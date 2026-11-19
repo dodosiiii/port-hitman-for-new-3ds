@@ -17,6 +17,7 @@
 #define PACKAGE_PATH "sdmc:/3ds/hitman47/data.c47p"
 #define DEFAULT_MISSION "C1_1"
 #define MAX_MISSIONS 64
+#define MAX_CUTSCENES 32
 #define MIN_VIEW_DIST 3000.0f
 #define MAX_VIEW_LIMIT 22000.0f
 #define NO_MODEL 0xFFFFFFFFu
@@ -45,6 +46,9 @@
 #define MAX_TEXTURES 2048
 #define MAX_MODELS 8192
 #define MAX_SCENE_OBJECTS 70000
+#define FTX_FLAG_TEXTURE_POINT 0x0010u
+#define FTX_FLAG_LIGHTMAP_POINT 0x0040u
+#define FTX_FLAG_OPACITY_TEST 0x0200u
 
 /* Memoire lineaire (GPU) : seuils en octets */
 #define LOW_LINEAR_EVICT (10u * 1024u * 1024u)
@@ -53,6 +57,8 @@
 /* Physique du joueur (unites = 1/100 m) */
 #define STEP_UP 70.0f
 #define GRAVITY 2500.0f
+#define PLAYER_GROUND_CLEARANCE 3.0f
+#define PLAYER_JUMP_SPEED 900.0f
 
 /*
  * Mettre a 1 si les textures apparaissent a l'envers (haut/bas inverse).
@@ -84,6 +90,7 @@ typedef struct
 	float position[3];
 	float texcoord[2];
 	float color[4];
+	float lightcoord[2];
 } Vertex;
 
 typedef struct
@@ -96,6 +103,7 @@ typedef struct
 	uint32_t first_vertex;
 	uint32_t face_flags;
 	int texture_slot;
+	int light_texture_slot;
 } DrawBatch;
 
 /* state : 0 = libre, 1 = chargee, 2 = echec permanent (cache negatif),
@@ -138,6 +146,9 @@ typedef struct
 	uint32_t id;
 	uint32_t type;
 	uint32_t model_id;
+	uint8_t collision_disabled;
+	uint8_t is_ladder;
+	uint8_t is_hidden;
 	float position[3];
 	C3D_Mtx world_matrix;
 	float bounds[6];
@@ -164,6 +175,28 @@ typedef enum
 	CAMERA_MODE_FREE = 1
 } CameraMode;
 
+typedef enum
+{
+	MENU_PAGE_MISSIONS = 0,
+	MENU_PAGE_MAIN,
+	MENU_PAGE_CUTSCENES,
+	MENU_PAGE_OPTIONS,
+	MENU_PAGE_CREDITS,
+	MENU_PAGE_CUTSCENE_VIEW,
+	MENU_PAGE_SUBPAGE
+} MenuPage;
+
+#define FRONTEND_STATE_MAIN 1u
+#define FRONTEND_STATE_NEW_GAME 2u
+#define FRONTEND_STATE_LOAD_GAME 3u
+#define FRONTEND_STATE_SELECT_LEVEL 4u
+#define FRONTEND_STATE_CREDITS 5u
+#define FRONTEND_STATE_INTRO 8u
+#define FRONTEND_STATE_DISPLAY 11u
+#define FRONTEND_STATE_CONTROLS 12u
+#define FRONTEND_STATE_GRAPHICS 13u
+#define FRONTEND_STATE_SOUND 7u
+
 typedef struct
 {
 	float position[3];
@@ -171,6 +204,11 @@ typedef struct
 	float vy;
 	uint32_t model_id;
 	int scene_obj_index;
+	int is_climbing;
+	float ladder_top_y;
+	float ladder_bottom_y;
+	float ground_ny;
+	int on_steep_slope;
 } Player;
 
 static Player s_player;
@@ -187,6 +225,12 @@ static float s_view_dist = DEFAULT_VIEW_DIST;
 static char s_mission_name[48] = DEFAULT_MISSION;
 static char s_mission_names[MAX_MISSIONS][48];
 static int s_mission_count = 0;
+static char s_cutscene_names[MAX_CUTSCENES][48];
+static int s_cutscene_count = 0;
+static int s_frontend_main_available;
+static int s_frontend_options_available;
+static int s_frontend_scene;
+static uint32_t s_frontend_state_id;
 static int s_spawn_fallback = 0;
 
 static DVLB_s *s_shader_binary;
@@ -198,8 +242,14 @@ static int s_model_view_location = -1;
 
 static C3D_Tex s_white_texture;
 static int s_white_texture_initialized = 0;
+static C3D_Tex s_modulation_white_texture;
+static int s_modulation_white_texture_initialized = 0;
 
 static Model s_models[MAX_MODELS];
+static Model s_hitman_model;
+static int s_hitman_model_loaded = 0;
+static int s_hitman_head_slot = -1;
+static int s_hitman_suit_slot = -1;
 static LoadedTexture s_texture_cache[MAX_TEXTURES];
 static uint32_t s_texture_cache_count = 0;
 static SceneObject s_scene_objects[MAX_SCENE_OBJECTS];
@@ -540,6 +590,15 @@ done:
 	return found;
 }
 
+static int is_primary_mission_name(const char *name)
+{
+	return name[0] == 'C'
+		&& name[1] >= '0' && name[1] <= '9'
+		&& name[2] == '_'
+		&& name[3] >= '0' && name[3] <= '9'
+		&& name[4] == '\0';
+}
+
 /* Lit la liste des missions de index.bin (l'ordre = l'indice de mission) */
 static int load_mission_list(void)
 {
@@ -552,6 +611,9 @@ static int load_mission_list(void)
 	uint32_t index;
 
 	s_mission_count = 0;
+	s_cutscene_count = 0;
+	s_frontend_main_available = 0;
+	s_frontend_options_available = 0;
 	snprintf(path, sizeof(path), "%s/index.bin", DATA_ROOT);
 	if (!read_file(path, &data, &size) || size < 20
 		|| memcmp(data, "C47I", 4) != 0 || read_u16(data + 4) != 1)
@@ -568,11 +630,28 @@ static int load_mission_list(void)
 	for (index = 0; index < mission_count && index < MAX_MISSIONS; ++index)
 	{
 		const uint8_t *record = data + 20 + index * 36;
+		char name[48];
 		if (!read_string(data + strings_offset, strings_size,
-			read_u32(record), s_mission_names[index], sizeof(s_mission_names[index])))
-			snprintf(s_mission_names[index], sizeof(s_mission_names[index]),
-				"mission_%lu", (unsigned long)index);
-		s_mission_count = (int)index + 1;
+			read_u32(record), name, sizeof(name)))
+			continue;
+		if (is_primary_mission_name(name)
+			&& s_mission_count < MAX_MISSIONS)
+		{
+			snprintf(s_mission_names[s_mission_count],
+				sizeof(s_mission_names[s_mission_count]), "%s", name);
+			s_mission_count++;
+		}
+		else if (strcmp(name, "Frontend_Main") == 0)
+			s_frontend_main_available = 1;
+		else if (strcmp(name, "Frontend_Options") == 0)
+			s_frontend_options_available = 1;
+		else if (strncmp(name, "Cutscene_", 9) == 0
+			&& s_cutscene_count < MAX_CUTSCENES)
+		{
+			snprintf(s_cutscene_names[s_cutscene_count],
+				sizeof(s_cutscene_names[s_cutscene_count]), "%s", name);
+			s_cutscene_count++;
+		}
 	}
 
 done:
@@ -581,8 +660,7 @@ done:
 }
 
 /*
- * Cherche le nom du fichier de texture. Premiere passe : mission exacte.
- * Deuxieme passe : n'importe quelle mission (textures partagees).
+ * Cherche le nom du fichier de texture dans l'index pour la mission demandee.
  */
 static int find_texture_asset(uint32_t mission_index, uint32_t texture_id,
 	uint32_t texture_kind, char *asset_name, size_t asset_name_size)
@@ -592,7 +670,6 @@ static int find_texture_asset(uint32_t mission_index, uint32_t texture_id,
 	uint32_t strings_offset;
 	uint32_t strings_size;
 	uint32_t index;
-	int pass;
 
 	if (!s_tex_index_data)
 	{
@@ -614,14 +691,53 @@ static int find_texture_asset(uint32_t mission_index, uint32_t texture_id,
 		|| strings_size != s_tex_index_size - strings_offset)
 		return 0;
 
-	for (pass = 0; pass < 2; ++pass)
+	for (index = 0; index < count; ++index)
 	{
-		for (index = 0; index < count; ++index)
+		const uint8_t *record = s_tex_index_data + 20 + index * 36;
+		if (read_u32(record) == mission_index
+			&& read_u32(record + 4) == texture_id
+			&& read_u32(record + 20) == texture_kind)
 		{
-			const uint8_t *record = s_tex_index_data + 20 + index * 36;
-			if ((pass == 1 || read_u32(record) == mission_index)
-				&& read_u32(record + 4) == texture_id
-				&& read_u32(record + 20) == texture_kind)
+			if (read_string(s_tex_index_data + strings_offset, strings_size,
+				read_u32(record + 24), asset_name, asset_name_size))
+				return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Recherche une texture par son nom d'origine (ex: Hitman_Head_01, Hitman_Openjacket)
+ */
+static int find_texture_asset_by_name(const char *name_to_find, char *asset_name, size_t asset_name_size)
+{
+	char path[128];
+	uint32_t count, strings_offset, strings_size, index;
+
+	if (!s_tex_index_data)
+	{
+		snprintf(path, sizeof(path), "%s/tex/index.bin", DATA_ROOT);
+		if (!read_file(path, &s_tex_index_data, &s_tex_index_size))
+			return 0;
+	}
+
+	if (s_tex_index_size < 20 || memcmp(s_tex_index_data, "C47T", 4) != 0
+		|| read_u16(s_tex_index_data + 4) != 1)
+		return 0;
+
+	count = read_u32(s_tex_index_data + 8);
+	strings_offset = read_u32(s_tex_index_data + 12);
+	strings_size = read_u32(s_tex_index_data + 16);
+
+	for (index = 0; index < count; ++index)
+	{
+		const uint8_t *record = s_tex_index_data + 20 + index * 36;
+		char tex_name[64];
+		if (read_string(s_tex_index_data + strings_offset, strings_size,
+			read_u32(record + 28), tex_name, sizeof(tex_name)))
+		{
+			if (strcmp(tex_name, name_to_find) == 0)
 			{
 				if (read_string(s_tex_index_data + strings_offset, strings_size,
 					read_u32(record + 24), asset_name, asset_name_size))
@@ -629,7 +745,6 @@ static int find_texture_asset(uint32_t mission_index, uint32_t texture_id,
 			}
 		}
 	}
-
 	return 0;
 }
 
@@ -739,6 +854,7 @@ static int load_texture(uint32_t mission_index, uint32_t texture_id,
 	Tex3DS_TextureFree(imported);
 
 	C3D_TexSetFilter(&texture->texture, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetFilterMipmap(&texture->texture, GPU_LINEAR);
 	C3D_TexSetWrap(&texture->texture, GPU_REPEAT, GPU_REPEAT);
 	return 1;
 }
@@ -872,14 +988,186 @@ static void texture_release(int slot_index)
 	 * si le meme modele ou un modele voisin est recharge peu apres. */
 }
 
+static int load_named_texture(const char *tex_name, int *out_slot)
+{
+	char asset_name[128];
+	char full_path[256];
+	uint8_t *file_data = NULL;
+	size_t file_size = 0;
+	int slot_index;
+	LoadedTexture *t;
+	Tex3DS_Texture imported;
+
+	if (*out_slot >= 0 && (uint32_t)*out_slot < s_texture_cache_count
+		&& s_texture_cache[*out_slot].state == 1)
+		return *out_slot;
+
+	if (!find_texture_asset_by_name(tex_name, asset_name, sizeof(asset_name)))
+	{
+		if (strcmp(tex_name, "Hitman_Head_01") == 0)
+			snprintf(asset_name, sizeof(asset_name), "b00dd940d882471bc2cdd6dd.t3x");
+		else if (strcmp(tex_name, "Hitman_Openjacket") == 0)
+			snprintf(asset_name, sizeof(asset_name), "618a32f1881f5bf7c69ebc3a.t3x");
+		else
+			return -1;
+	}
+
+	snprintf(full_path, sizeof(full_path), "%s/tex/%s", DATA_ROOT, asset_name);
+	if (!read_file(full_path, &file_data, &file_size) || file_size < 16)
+		return -1;
+
+	if (s_texture_cache_count >= MAX_TEXTURES)
+	{
+		free(file_data);
+		return -1;
+	}
+
+	slot_index = (int)s_texture_cache_count++;
+	t = &s_texture_cache[slot_index];
+	memset(t, 0, sizeof(*t));
+
+	imported = Tex3DS_TextureImport(file_data, file_size,
+		&t->texture, NULL, false);
+	free(file_data);
+
+	if (!imported)
+		return -1;
+	Tex3DS_TextureFree(imported);
+
+	C3D_TexSetFilter(&t->texture, GPU_LINEAR, GPU_LINEAR);
+	C3D_TexSetFilterMipmap(&t->texture, GPU_LINEAR);
+	C3D_TexSetWrap(&t->texture, GPU_REPEAT, GPU_REPEAT);
+	t->state = 1;
+	t->refs = 9999;
+	t->last_used_frame = 0xFFFFFFFFu;
+	*out_slot = slot_index;
+	return slot_index;
+}
+
+static int load_hitman_model(void)
+{
+	char path[128];
+	uint8_t *data = NULL;
+	size_t size = 0;
+	uint32_t vertex_count, index_count, batch_count, index;
+	size_t batch_offset, vertex_offset, index_offset;
+	float pos_origin[3], pos_scale[3], uv_origin[2], uv_scale[2];
+
+	if (s_hitman_model_loaded && s_hitman_model.vertices)
+		return 1;
+
+	snprintf(path, sizeof(path), "%s/mesh/C1_1/01514.c47m", DATA_ROOT);
+	if (!read_file(path, &data, &size) || size < MODEL_HEADER_SIZE
+		|| memcmp(data, "C47M", 4) != 0 || read_u16(data + 4) != 1)
+		return 0;
+
+	vertex_count = read_u32(data + 8);
+	index_count = read_u32(data + 12);
+	batch_count = read_u32(data + 16);
+	if (vertex_count == 0 || index_count == 0 || batch_count == 0)
+	{
+		free(data);
+		return 0;
+	}
+
+	batch_offset = MODEL_HEADER_SIZE;
+	vertex_offset = batch_offset + (size_t)batch_count * MODEL_BATCH_SIZE;
+	index_offset = vertex_offset + (size_t)vertex_count * MODEL_VERTEX_SIZE;
+	if (index_offset + (size_t)index_count * 2 > size)
+	{
+		free(data);
+		return 0;
+	}
+
+	for (index = 0; index < 3; ++index)
+	{
+		pos_origin[index] = read_f32(data + 24 + index * 4);
+		pos_scale[index] = read_f32(data + 36 + index * 4);
+	}
+	for (index = 0; index < 2; ++index)
+	{
+		uv_origin[index] = read_f32(data + 48 + index * 4);
+		uv_scale[index] = read_f32(data + 56 + index * 4);
+	}
+
+	s_hitman_model.vertices = linearAlloc((size_t)vertex_count * sizeof(Vertex));
+	s_hitman_model.indices = linearAlloc((size_t)index_count * sizeof(uint16_t));
+	s_hitman_model.batches = calloc(batch_count, sizeof(DrawBatch));
+	if (!s_hitman_model.vertices || !s_hitman_model.indices || !s_hitman_model.batches)
+	{
+		free(data);
+		return 0;
+	}
+
+	for (index = 0; index < vertex_count; ++index)
+	{
+		const uint8_t *record = data + vertex_offset + index * MODEL_VERTEX_SIZE;
+		Vertex *v = (Vertex *)s_hitman_model.vertices + index;
+		uint32_t a;
+		for (a = 0; a < 3; ++a)
+		{
+			int16_t q = (int16_t)read_u16(record + a * 2);
+			v->position[a] = pos_origin[a] + q * pos_scale[a];
+		}
+		for (a = 0; a < 2; ++a)
+		{
+			uint16_t q = read_u16(record + 6 + a * 2);
+			float uv = uv_origin[a] + q * uv_scale[a];
+			v->texcoord[a] = sanitize_uv(uv);
+			v->lightcoord[a] = 0.0f;
+		}
+		for (a = 0; a < 4; ++a)
+			v->color[a] = 1.0f;
+	}
+
+	for (index = 0; index < index_count; ++index)
+		((uint16_t *)s_hitman_model.indices)[index] = read_u16(data + index_offset + index * 2);
+
+	s_hitman_model.vertex_count = vertex_count;
+	s_hitman_model.index_count = index_count;
+	s_hitman_model.batch_count = batch_count;
+
+	load_named_texture("Hitman_Head_01", &s_hitman_head_slot);
+	load_named_texture("Hitman_Openjacket", &s_hitman_suit_slot);
+
+	for (index = 0; index < batch_count; ++index)
+	{
+		const uint8_t *record = data + batch_offset + index * MODEL_BATCH_SIZE;
+		DrawBatch *b = &s_hitman_model.batches[index];
+		b->texture_id = read_u32(record);
+		b->light_texture_id = NO_TEXTURE;
+		b->texture_kind = 1;
+		b->first_index = read_u32(record + 8);
+		b->index_count = read_u32(record + 12);
+		b->first_vertex = read_u32(record + 16);
+		b->face_flags = read_u32(record + 20);
+		b->light_texture_slot = -1;
+
+		if (index == 0)
+			b->texture_slot = s_hitman_head_slot;
+		else if (index == 2)
+			b->texture_slot = s_hitman_suit_slot;
+		else
+			b->texture_slot = -1;
+	}
+
+	free(data);
+	s_hitman_model_loaded = 1;
+	return 1;
+}
+
 static void model_release(Model *model)
 {
 	uint32_t b;
 	if (model->batches)
 	{
 		for (b = 0; b < model->batch_count; ++b)
+		{
 			if (model->batches[b].texture_slot >= 0)
 				texture_release(model->batches[b].texture_slot);
+			if (model->batches[b].light_texture_slot >= 0)
+				texture_release(model->batches[b].light_texture_slot);
+		}
 		free(model->batches);
 	}
 	if (model->vertices)
@@ -960,7 +1248,10 @@ static int model_load(uint32_t mission_index, uint32_t model_id, Model *out_mode
 	/* Tous les slots a -1 AVANT toute chose (calloc met 0 = slot valide !) */
 	out_model->batch_count = batch_count;
 	for (index = 0; index < batch_count; ++index)
+	{
 		out_model->batches[index].texture_slot = -1;
+		out_model->batches[index].light_texture_slot = -1;
+	}
 
 	for (index = 0; index < vertex_count; ++index)
 	{
@@ -983,6 +1274,17 @@ static int model_load(uint32_t mission_index, uint32_t model_id, Model *out_mode
 				uv = 1.0f - uv;
 #endif
 			vertex->texcoord[axis] = uv;
+		}
+		for (axis = 0; axis < 2; ++axis)
+		{
+			float uv = light_uv_origin[axis]
+				+ read_u16(record + 10 + axis * 2) * light_uv_scale[axis];
+			uv = sanitize_uv(uv);
+#if TEXTURE_FLIP_V
+			if (axis == 1)
+				uv = 1.0f - uv;
+#endif
+			vertex->lightcoord[axis] = uv;
 		}
 		for (axis = 0; axis < 4; ++axis)
 			vertex->color[axis] = record[14 + axis] / 255.0f;
@@ -1012,44 +1314,64 @@ static int model_load(uint32_t mission_index, uint32_t model_id, Model *out_mode
 		batch->first_vertex = read_u32(record + 16);
 		batch->face_flags = read_u32(record + 20);
 		batch->texture_slot = -1;
+		batch->light_texture_slot = -1;
 
 		if (batch->first_index > index_count
 			|| batch->index_count > index_count - batch->first_index
 			|| batch->index_count == 0 || batch->index_count % 3 != 0)
 			goto fail;
 
-		if (batch->texture_id != NO_TEXTURE)
 		{
 			int transient = 0;
-			int slot = get_texture_slot(mission_index, batch->texture_id, 1, &transient);
-			if (slot < 0 && !transient)
-				slot = get_texture_slot(mission_index, batch->texture_id, 2, &transient);
-			if (slot < 0 && !transient && batch->light_texture_id != NO_TEXTURE)
-				slot = get_texture_slot(mission_index, batch->light_texture_id, 2, &transient);
-			if (slot < 0 && transient)
+			int slot = -1;
+			int use_light_uv_as_base = 0;
+
+			if (batch->texture_id != NO_TEXTURE)
+			{
+				slot = get_texture_slot(
+					mission_index, batch->texture_id, 1, &transient);
+				if (slot < 0 && !transient)
+					slot = get_texture_slot(
+						mission_index, batch->texture_id, 2, &transient);
+				if (slot < 0 && !transient
+					&& batch->light_texture_id != NO_TEXTURE)
+				{
+					slot = get_texture_slot(
+						mission_index, batch->light_texture_id, 2, &transient);
+					use_light_uv_as_base = slot >= 0;
+				}
+			}
+			else if (batch->light_texture_id != NO_TEXTURE)
+			{
+				slot = get_texture_slot(
+					mission_index, batch->light_texture_id, 2, &transient);
+				if (slot < 0 && !transient)
+					slot = get_texture_slot(
+						mission_index, batch->light_texture_id, 1, &transient);
+				use_light_uv_as_base = 1;
+			}
+
+			if (transient)
 			{
 				result = -1;
 				goto fail;
 			}
+			batch->texture_kind = use_light_uv_as_base ? 2 : 1;
 			batch->texture_slot = slot;
-		}
-		else if (batch->light_texture_id != NO_TEXTURE)
-		{
-			/*
-			 * Face sans texture de base mais avec une lightmap : on affiche la
-			 * lightmap (avec ses propres UV) au lieu d'un aplat blanc.
-			 */
-			int transient = 0;
-			int slot = get_texture_slot(mission_index, batch->light_texture_id, 2, &transient);
-			if (slot < 0 && !transient)
-				slot = get_texture_slot(mission_index, batch->light_texture_id, 1, &transient);
-			if (slot < 0 && transient)
+
+			if (slot >= 0 && batch->light_texture_id != NO_TEXTURE
+				&& !use_light_uv_as_base)
 			{
-				result = -1;
-				goto fail;
+				batch->light_texture_slot = get_texture_slot(
+					mission_index, batch->light_texture_id, 2, &transient);
+				if (transient)
+				{
+					result = -1;
+					goto fail;
+				}
 			}
-			batch->texture_slot = slot;
-			if (slot >= 0)
+
+			if (use_light_uv_as_base && slot >= 0)
 			{
 				uint32_t vend = vertex_count;
 				uint32_t vi;
@@ -1060,17 +1382,9 @@ static int model_load(uint32_t mission_index, uint32_t model_id, Model *out_mode
 				{
 					for (vi = batch->first_vertex; vi < vend; ++vi)
 					{
-						const uint8_t *vrec = data + vertex_offset + (size_t)vi * MODEL_VERTEX_SIZE;
 						Vertex *vtx = (Vertex *)out_model->vertices + vi;
-						float lu = light_uv_origin[0] + read_u16(vrec + 10) * light_uv_scale[0];
-						float lv = light_uv_origin[1] + read_u16(vrec + 12) * light_uv_scale[1];
-						lu = sanitize_uv(lu);
-						lv = sanitize_uv(lv);
-#if TEXTURE_FLIP_V
-						lv = 1.0f - lv;
-#endif
-						vtx->texcoord[0] = lu;
-						vtx->texcoord[1] = lv;
+						vtx->texcoord[0] = vtx->lightcoord[0];
+						vtx->texcoord[1] = vtx->lightcoord[1];
 					}
 				}
 			}
@@ -1191,6 +1505,8 @@ static int is_helper_or_editor_object(const char *name, uint32_t type)
 		return 1;
 	if (strstr(lower, "posbox") || strstr(lower, "staticcam") || strstr(lower, "activatebox"))
 		return 1;
+	if (strstr(lower, "sound") || strstr(lower, "musiccontrol"))
+		return 1;
 	if (strstr(lower, "arrow") || strstr(lower, "t1guide"))
 		return 1;
 	if (strstr(lower, "soundstreet") || strstr(lower, "soundambience") || strstr(lower, "soundenvironment"))
@@ -1201,6 +1517,29 @@ static int is_helper_or_editor_object(const char *name, uint32_t type)
 		return 1;
 
 	return 0;
+}
+
+static int is_non_solid_background(const char *name)
+{
+	char lower[128];
+	size_t len;
+	size_t i;
+	if (!name || !*name)
+		return 0;
+
+	len = strlen(name);
+	if (len >= sizeof(lower))
+		len = sizeof(lower) - 1;
+	for (i = 0; i < len; ++i)
+	{
+		char c = name[i];
+		lower[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+	}
+	lower[len] = '\0';
+
+	return strstr(lower, "backdrop") != NULL
+		|| strstr(lower, "/sky") != NULL
+		|| strstr(lower, "/cloud") != NULL;
 }
 
 static void player_update_matrix(SceneObject *obj, float x, float y, float z, float yaw)
@@ -1240,21 +1579,207 @@ static void player_update_matrix(SceneObject *obj, float x, float y, float z, fl
 	obj->radius = 120.0f;
 }
 
-/* Collision horizontale : ignore ce qui est franchissable (marche) ou au-dessus de la tete */
+#define MAX_CLIMB_SLOPE_NY 0.65f /* Pente max franchissable (~49 deg) */
+
+static inline void transform_point(const SceneObject *obj, const float local[3], float world[3])
+{
+	const C3D_Mtx *wm = &obj->world_matrix;
+	world[0] = local[0] * wm->m[0 * 4 + 3] + local[1] * wm->m[1 * 4 + 3] + local[2] * wm->m[2 * 4 + 3] + wm->m[3 * 4 + 3];
+	world[1] = local[0] * wm->m[0 * 4 + 2] + local[1] * wm->m[1 * 4 + 2] + local[2] * wm->m[2 * 4 + 2] + wm->m[3 * 4 + 2];
+	world[2] = local[0] * wm->m[0 * 4 + 1] + local[1] * wm->m[1 * 4 + 1] + local[2] * wm->m[2 * 4 + 1] + wm->m[3 * 4 + 1];
+}
+
+static inline int point_in_triangle_2d(float px, float pz,
+	float x0, float z0, float x1, float z1, float x2, float z2,
+	float *out_u, float *out_v, float *out_w)
+{
+	float c0 = (x1 - x0) * (pz - z0) - (z1 - z0) * (px - x0);
+	float c1 = (x2 - x1) * (pz - z1) - (z2 - z1) * (px - x1);
+	float c2 = (x0 - x2) * (pz - z2) - (z0 - z2) * (px - x2);
+
+	if ((c0 >= -0.05f && c1 >= -0.05f && c2 >= -0.05f) ||
+	    (c0 <= 0.05f && c1 <= 0.05f && c2 <= 0.05f))
+	{
+		float area = c0 + c1 + c2;
+		if (fabsf(area) > 1e-5f)
+		{
+			*out_u = c1 / area;
+			*out_v = c2 / area;
+			*out_w = c0 / area;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Calcule avec precision le sol sous (x, z), la normale de la pente,
+ * et detecte si le joueur est contre une echelle.
+ */
+static int ground_height_ex(float x, float y, float z, float *out_height,
+	float *out_nx, float *out_ny, float *out_nz, int *out_near_ladder, const SceneObject **out_ladder_obj)
+{
+	uint32_t i;
+	int found = 0;
+	float best_height = -1.0e9f;
+	float best_nx = 0.0f;
+	float best_ny = 1.0f;
+	float best_nz = 0.0f;
+
+	if (out_near_ladder) *out_near_ladder = 0;
+	if (out_ladder_obj) *out_ladder_obj = NULL;
+
+	for (i = 0; i < s_scene_object_count; ++i)
+	{
+		const SceneObject *obj = &s_scene_objects[i];
+		const Model *model;
+		float top;
+
+		if (obj->model_id == s_player.model_id || obj->collision_disabled || obj->is_hidden)
+			continue;
+
+		/* Echelle detectee */
+		if (obj->is_ladder)
+		{
+			if (x >= obj->bounds[0] - 50.0f && x <= obj->bounds[3] + 50.0f
+				&& z >= obj->bounds[2] - 50.0f && z <= obj->bounds[5] + 50.0f
+				&& y >= obj->bounds[1] - 40.0f && y <= obj->bounds[4] + 40.0f)
+			{
+				if (out_near_ladder) *out_near_ladder = 1;
+				if (out_ladder_obj) *out_ladder_obj = obj;
+			}
+		}
+
+		/* Filtre AABB 2D horizontal */
+		if (x < obj->bounds[0] - 15.0f || x > obj->bounds[3] + 15.0f
+			|| z < obj->bounds[2] - 15.0f || z > obj->bounds[5] + 15.0f)
+			continue;
+
+		top = obj->bounds[4];
+		if (top > y + STEP_UP + 20.0f && obj->bounds[1] > y + STEP_UP)
+			continue;
+
+		/* Test des triangles reels du maillage */
+		if (obj->model_id < MAX_MODELS)
+		{
+			model = &s_models[obj->model_id];
+			if (model->loaded && model->vertices && model->indices && model->index_count >= 3)
+			{
+				const Vertex *verts = (const Vertex *)model->vertices;
+				const uint16_t *indices = (const uint16_t *)model->indices;
+				uint32_t t;
+
+				for (t = 0; t + 2 < model->index_count; t += 3)
+				{
+					uint16_t i0 = indices[t];
+					uint16_t i1 = indices[t + 1];
+					uint16_t i2 = indices[t + 2];
+					float v0[3], v1[3], v2[3];
+					float min_tx, max_tx, min_tz, max_tz;
+					float u, v, w, tri_y;
+
+					if (i0 >= model->vertex_count || i1 >= model->vertex_count || i2 >= model->vertex_count)
+						continue;
+
+					transform_point(obj, verts[i0].position, v0);
+					transform_point(obj, verts[i1].position, v1);
+					transform_point(obj, verts[i2].position, v2);
+
+					min_tx = fminf(v0[0], fminf(v1[0], v2[0])) - 1.0f;
+					max_tx = fmaxf(v0[0], fmaxf(v1[0], v2[0])) + 1.0f;
+					if (x < min_tx || x > max_tx) continue;
+
+					min_tz = fminf(v0[2], fminf(v1[2], v2[2])) - 1.0f;
+					max_tz = fmaxf(v0[2], fmaxf(v1[2], v2[2])) + 1.0f;
+					if (z < min_tz || z > max_tz) continue;
+
+					if (point_in_triangle_2d(x, z, v0[0], v0[2], v1[0], v1[2], v2[0], v2[2], &u, &v, &w))
+					{
+						tri_y = u * v0[1] + v * v1[1] + w * v2[1];
+						if (tri_y <= y + STEP_UP + 2.0f && tri_y > best_height)
+						{
+							float e1x = v1[0] - v0[0], e1y = v1[1] - v0[1], e1z = v1[2] - v0[2];
+							float e2x = v2[0] - v0[0], e2y = v2[1] - v0[1], e2z = v2[2] - v0[2];
+							float nx = e1y * e2z - e1z * e2y;
+							float ny = e1z * e2x - e1x * e2z;
+							float nz = e1x * e2y - e1y * e2x;
+							float len;
+
+							if (ny < 0.0f)
+							{
+								nx = -nx; ny = -ny; nz = -nz;
+							}
+							len = sqrtf(nx * nx + ny * ny + nz * nz);
+							if (len > 1e-5f)
+							{
+								nx /= len; ny /= len; nz /= len;
+							}
+							else
+							{
+								nx = 0.0f; ny = 1.0f; nz = 0.0f;
+							}
+
+							best_height = tri_y;
+							best_nx = nx;
+							best_ny = ny;
+							best_nz = nz;
+							found = 1;
+						}
+					}
+				}
+				if (found && best_height > top - 20.0f)
+					continue;
+			}
+		}
+
+		/* Repli : sommet AABB si pas de triangles */
+		if (top <= y + STEP_UP && top > best_height)
+		{
+			if (x >= obj->bounds[0] && x <= obj->bounds[3]
+				&& z >= obj->bounds[2] && z <= obj->bounds[5])
+			{
+				best_height = top;
+				best_nx = 0.0f;
+				best_ny = 1.0f;
+				best_nz = 0.0f;
+				found = 1;
+			}
+		}
+	}
+
+	if (found)
+	{
+		*out_height = best_height;
+		if (out_nx) *out_nx = best_nx;
+		if (out_ny) *out_ny = best_ny;
+		if (out_nz) *out_nz = best_nz;
+	}
+	return found;
+}
+
+static int ground_height(float x, float y, float z, float *out_height)
+{
+	return ground_height_ex(x, y, z, out_height, NULL, NULL, NULL, NULL, NULL);
+}
+
+/* Collision horizontale : ignore marches franchissables et echelles */
 static int check_player_collision(float x, float y, float z, float radius)
 {
 	uint32_t i;
 	for (i = 0; i < s_scene_object_count; ++i)
 	{
 		const SceneObject *obj = &s_scene_objects[i];
-		if (obj->model_id == s_player.model_id || obj->model_id == NO_MODEL)
+		if (obj->model_id == s_player.model_id || obj->model_id == NO_MODEL
+			|| obj->collision_disabled || obj->is_hidden)
 			continue;
 
-		/* Franchissable : sommet de l'objet sous la hauteur de marche */
+		if (obj->is_ladder)
+			continue;
+
 		if (obj->bounds[4] <= y + STEP_UP)
 			continue;
-		/* Au-dessus de la tete de 47 */
-		if (obj->bounds[1] >= y + 170.0f)
+
+		if (obj->bounds[1] >= y + 175.0f)
 			continue;
 
 		if (x + radius >= obj->bounds[0] && x - radius <= obj->bounds[3] &&
@@ -1266,59 +1791,107 @@ static int check_player_collision(float x, float y, float z, float radius)
 	return 0;
 }
 
-/* Hauteur du sol sous (x,z) parmi les objets dont le sommet est <= y + STEP_UP */
-static int ground_height(float x, float y, float z, float *out_height)
+/*
+ * Verifie si le deplacement vers (tx, tz) est possible physiquement :
+ * - Pas de mur solide
+ * - Marche <= STEP_UP franchissable (escaliers)
+ * - Pente praticable (pente > 49 deg refusee si montée)
+ */
+static int can_move_to(float cur_x, float cur_y, float cur_z,
+	float target_x, float target_z, float *out_new_y)
 {
-	uint32_t i;
-	int found = 0;
-	float best = -1.0e9f;
+	float ground;
+	float nx, ny, nz;
+	int near_ladder;
+	(void)cur_x;
+	(void)cur_z;
 
-	for (i = 0; i < s_scene_object_count; ++i)
+	if (check_player_collision(target_x, cur_y, target_z, 30.0f))
+		return 0;
+
+	if (ground_height_ex(target_x, cur_y, target_z, &ground, &nx, &ny, &nz, &near_ladder, NULL))
 	{
-		const SceneObject *obj = &s_scene_objects[i];
-		float top;
-		if (obj->model_id == s_player.model_id || obj->model_id == NO_MODEL)
-			continue;
-		top = obj->bounds[4];
-		if (top > y + STEP_UP || top < best)
-			continue;
-		if (x < obj->bounds[0] || x > obj->bounds[3]
-			|| z < obj->bounds[2] || z > obj->bounds[5])
-			continue;
-		best = top;
-		found = 1;
+		float dy = ground - cur_y;
+
+		/* Si le deplacement grimpe */
+		if (dy > 0.5f)
+		{
+			/* Escaliers et marches */
+			if (dy > STEP_UP)
+				return 0;
+
+			/* Pente trop raide : impossible a monter (glissera au lieu de monter) */
+			if (ny < MAX_CLIMB_SLOPE_NY)
+				return 0;
+		}
+
+		if (out_new_y)
+			*out_new_y = ground;
+		return 1;
 	}
-	if (found)
-		*out_height = best;
-	return found;
+
+	return 1;
 }
 
 static void player_update_vertical(float dt)
 {
 	float ground;
-	if (!ground_height(s_player.position[0], s_player.position[1],
-		s_player.position[2], &ground))
+	float nx, ny, nz;
+	int near_ladder;
+
+	if (s_player.is_climbing)
+		return;
+
+	if (!ground_height_ex(s_player.position[0], s_player.position[1],
+		s_player.position[2], &ground, &nx, &ny, &nz, &near_ladder, NULL))
 	{
-		s_player.vy = 0.0f;
+		s_player.vy -= GRAVITY * dt;
+		s_player.position[1] += s_player.vy * dt;
 		return;
 	}
 
-	if (s_player.position[1] > ground + 0.5f)
+	s_player.ground_ny = ny;
+	s_player.on_steep_slope = (ny < MAX_CLIMB_SLOPE_NY);
+
+	if (s_player.vy > 0.0f
+		|| s_player.position[1] > ground + PLAYER_GROUND_CLEARANCE + 1.0f)
 	{
-		/* Chute libre */
+		/* Chute libre / Saut */
 		s_player.vy -= GRAVITY * dt;
 		s_player.position[1] += s_player.vy * dt;
-		if (s_player.position[1] <= ground)
+		if (s_player.position[1] <= ground + PLAYER_GROUND_CLEARANCE)
 		{
-			s_player.position[1] = ground;
+			s_player.position[1] = ground + PLAYER_GROUND_CLEARANCE;
 			s_player.vy = 0.0f;
 		}
 	}
 	else
 	{
 		s_player.vy = 0.0f;
-		s_player.position[1] = ground;
+		s_player.position[1] = ground + PLAYER_GROUND_CLEARANCE;
+
+		/* Glissade physique le long des pentes trop raides (> 49 deg) */
+		if (s_player.on_steep_slope && ny >= 0.15f)
+		{
+			float slide_factor = (1.0f - ny) * 450.0f * dt;
+			float stx = s_player.position[0] + nx * slide_factor;
+			float stz = s_player.position[2] + nz * slide_factor;
+			if (!check_player_collision(stx, s_player.position[1], stz, 28.0f))
+			{
+				s_player.position[0] = stx;
+				s_player.position[2] = stz;
+			}
+		}
 	}
+}
+
+static int player_is_grounded(void)
+{
+	float ground;
+	return s_player.vy <= 0.0f && !s_player.is_climbing
+		&& ground_height(s_player.position[0], s_player.position[1],
+			s_player.position[2], &ground)
+		&& s_player.position[1] <= ground + PLAYER_GROUND_CLEARANCE + 1.0f;
 }
 
 /*
@@ -1398,6 +1971,66 @@ static void evict_far_models(int max_unloads)
 	}
 }
 
+static void frame_cutscene_preview(void)
+{
+	float mins[3] = {0.0f, 0.0f, 0.0f};
+	float maxs[3] = {0.0f, 0.0f, 0.0f};
+	float center[3];
+	float half_width;
+	float half_height;
+	float half_depth;
+	float distance;
+	uint32_t i;
+	uint32_t axis;
+	int have_bounds = 0;
+	const float tan_half_fov = 0.57735f;
+
+	for (i = 0; i < s_scene_object_count; ++i)
+	{
+		const SceneObject *obj = &s_scene_objects[i];
+		if (obj->model_id >= MAX_MODELS)
+			continue;
+		if (!have_bounds)
+		{
+			for (axis = 0; axis < 3; ++axis)
+			{
+				mins[axis] = obj->bounds[axis];
+				maxs[axis] = obj->bounds[axis + 3];
+			}
+			have_bounds = 1;
+			continue;
+		}
+		for (axis = 0; axis < 3; ++axis)
+		{
+			if (obj->bounds[axis] < mins[axis])
+				mins[axis] = obj->bounds[axis];
+			if (obj->bounds[axis + 3] > maxs[axis])
+				maxs[axis] = obj->bounds[axis + 3];
+		}
+	}
+
+	if (!have_bounds)
+		return;
+
+	for (axis = 0; axis < 3; ++axis)
+		center[axis] = (mins[axis] + maxs[axis]) * 0.5f;
+	half_width = (maxs[0] - mins[0]) * 0.5f;
+	half_height = (maxs[1] - mins[1]) * 0.5f;
+	half_depth = (maxs[2] - mins[2]) * 0.5f;
+	distance = fmaxf(
+		half_width / (tan_half_fov * C3D_AspectRatioTop),
+		half_height / tan_half_fov);
+	distance = fmaxf(distance, half_depth) + 100.0f;
+	if (distance > s_view_dist)
+		distance = s_view_dist;
+
+	s_camera.position[0] = center[0];
+	s_camera.position[1] = center[1];
+	s_camera.position[2] = center[2] + distance;
+	s_camera.yaw = 3.14159265f;
+	s_camera.pitch = 0.0f;
+}
+
 static int scene_load(void)
 {
 	char path[128];
@@ -1408,6 +2041,7 @@ static int scene_load(void)
 	uint32_t string_offset;
 	uint32_t string_size;
 	uint32_t index;
+	int has_interface_camera = 0;
 
 	if (!find_mission_index(&s_mission_index))
 	{
@@ -1457,11 +2091,7 @@ static int scene_load(void)
 		uint32_t k;
 		int is_hero_candidate = 0;
 
-		if (model_id == NO_MODEL || model_id >= MAX_MODELS)
-			continue;
-		if (scene_flags & 1)
-			continue;
-
+		obj_name[0] = '\0';
 		if (read_string(data + string_offset, string_size,
 			name_offset, obj_name, sizeof(obj_name)))
 		{
@@ -1474,12 +2104,32 @@ static int scene_load(void)
 				lower_hero[hi] = (obj_name[hi] >= 'A' && obj_name[hi] <= 'Z') ? (char)(obj_name[hi] + 32) : obj_name[hi];
 			lower_hero[hlen] = '\0';
 
+			if (s_frontend_scene && s_frontend_state_id != UINT32_MAX
+				&& (scene_flags >> 1) != 0
+				&& (scene_flags >> 1) != s_frontend_state_id)
+				continue;
+			if (s_frontend_scene && strstr(lower_hero, "camera")
+				&& !has_interface_camera)
+			{
+				for (k = 0; k < 16; ++k)
+					matrix[k] = read_f32(record + 32 + k * 4);
+				s_camera.position[0] = matrix[12];
+				s_camera.position[1] = matrix[13];
+				s_camera.position[2] = matrix[14];
+				s_camera.yaw = atan2f(matrix[8], matrix[10]);
+				s_camera.pitch = asinf(fmaxf(-1.0f,
+					fminf(1.0f, matrix[9])));
+				has_interface_camera = 1;
+			}
+
 			if (is_secondary_lod(obj_name))
 				continue;
 			if (is_helper_or_editor_object(obj_name, read_u32(record + 4)))
 				continue;
 
-			if (strstr(lower_hero, "hero/ground") || strstr(lower_hero, "characters/hero"))
+			if (!s_frontend_scene
+				&& (strstr(lower_hero, "hero/ground")
+					|| strstr(lower_hero, "characters/hero")))
 				is_hero_candidate = 1;
 		}
 		else
@@ -1488,6 +2138,12 @@ static int scene_load(void)
 			if (read_u32(record + 4) == 28)
 				continue;
 		}
+
+		if (model_id == NO_MODEL || model_id >= MAX_MODELS)
+			continue;
+		if ((scene_flags & 1)
+			&& !(s_frontend_scene && s_frontend_state_id == UINT32_MAX))
+			continue;
 
 		for (k = 0; k < 16; ++k)
 			matrix[k] = read_f32(record + 32 + k * 4);
@@ -1502,6 +2158,9 @@ static int scene_load(void)
 		obj->id = read_u32(record);
 		obj->type = read_u32(record + 4);
 		obj->model_id = model_id;
+		obj->collision_disabled = is_non_solid_background(obj_name);
+		obj->is_ladder = (obj_name[0] != '\0' && (strstr(obj_name, "adder") || strstr(obj_name, "ADDER"))) ? 1 : 0;
+		obj->is_hidden = 0;
 		obj->position[0] = matrix[12];
 		obj->position[1] = matrix[13];
 		obj->position[2] = matrix[14];
@@ -1558,7 +2217,7 @@ static int scene_load(void)
 	if (strcmp(s_mission_name, DEFAULT_MISSION) == 0)
 	{
 		s_player.position[0] = 1217.88f;
-		s_player.position[1] = 0.0f;
+		s_player.position[1] = 0.08f;
 		s_player.position[2] = -4939.37f;
 	}
 	else if (s_player.scene_obj_index >= 0)
@@ -1600,6 +2259,26 @@ static int scene_load(void)
 	else
 		s_player.model_id = 1514;
 
+	if (s_frontend_scene)
+	{
+		s_player.scene_obj_index = -1;
+		s_player.model_id = NO_MODEL;
+		s_player.vy = 0.0f;
+		s_spawn_fallback = 1;
+		s_camera_mode = CAMERA_MODE_FREE;
+		if (s_frontend_state_id == UINT32_MAX)
+			frame_cutscene_preview();
+		else if (!has_interface_camera)
+		{
+			s_camera.position[0] = 0.0f;
+			s_camera.position[1] = 0.0f;
+			s_camera.position[2] = 0.0f;
+			s_camera.yaw = 3.14159265f;
+			s_camera.pitch = 0.0f;
+		}
+		return 1;
+	}
+
 	if (s_player.scene_obj_index < 0 && s_scene_object_count < MAX_SCENE_OBJECTS)
 	{
 		SceneObject *p_obj;
@@ -1617,7 +2296,7 @@ static int scene_load(void)
 		float start_y = s_player.position[1] + 200.0f;
 		if (ground_height(s_player.position[0], start_y,
 			s_player.position[2], &g) && g < start_y)
-			s_player.position[1] = g;
+			s_player.position[1] = g + PLAYER_GROUND_CLEARANCE;
 	}
 	s_camera_mode = s_spawn_fallback ? CAMERA_MODE_FREE : CAMERA_MODE_THIRD_PERSON;
 
@@ -1642,6 +2321,10 @@ static int scene_load(void)
 	/* 47 d'abord */
 	if (s_player.model_id != NO_MODEL)
 		model_try_load(s_player.model_id);
+
+	/* Modele permanent Agent 47 (tete + costume) */
+	if (!s_frontend_scene)
+		load_hitman_model();
 
 	return s_scene_object_count > 0;
 }
@@ -1681,10 +2364,24 @@ static void scene_unload(void)
 static void scene_free_all(void)
 {
 	scene_unload();
+	/* Liberation du modele permanent Agent 47 */
+	if (s_hitman_model_loaded)
+	{
+		model_release(&s_hitman_model);
+		memset(&s_hitman_model, 0, sizeof(s_hitman_model));
+		s_hitman_model_loaded = 0;
+		s_hitman_head_slot = -1;
+		s_hitman_suit_slot = -1;
+	}
 	if (s_white_texture_initialized)
 	{
 		C3D_TexDelete(&s_white_texture);
 		s_white_texture_initialized = 0;
+	}
+	if (s_modulation_white_texture_initialized)
+	{
+		C3D_TexDelete(&s_modulation_white_texture);
+		s_modulation_white_texture_initialized = 0;
 	}
 }
 
@@ -1733,6 +2430,7 @@ static int scene_init(void)
 	AttrInfo_AddLoader(C3D_GetAttrInfo(), 0, GPU_FLOAT, 3);
 	AttrInfo_AddLoader(C3D_GetAttrInfo(), 1, GPU_FLOAT, 2);
 	AttrInfo_AddLoader(C3D_GetAttrInfo(), 2, GPU_FLOAT, 4);
+	AttrInfo_AddLoader(C3D_GetAttrInfo(), 3, GPU_FLOAT, 2);
 
 	Mtx_PerspTilt(&s_projection, C3D_AngleFromDegrees(60.0f),
 		C3D_AspectRatioTop, NEAR_PLANE, FAR_PLANE, false);
@@ -1758,6 +2456,19 @@ static int scene_init(void)
 			s_white_texture_initialized = 1;
 		}
 	}
+	if (!s_modulation_white_texture_initialized)
+	{
+		if (C3D_TexInit(&s_modulation_white_texture, 8, 8, GPU_RGBA8))
+		{
+			memset(s_modulation_white_texture.data, 0xFF, 8 * 8 * 4);
+			C3D_TexFlush(&s_modulation_white_texture);
+			C3D_TexSetFilter(
+				&s_modulation_white_texture, GPU_LINEAR, GPU_LINEAR);
+			C3D_TexSetWrap(
+				&s_modulation_white_texture, GPU_REPEAT, GPU_REPEAT);
+			s_modulation_white_texture_initialized = 1;
+		}
+	}
 
 	C3D_TexEnv *environment = C3D_GetTexEnv(0);
 	C3D_TexEnvInit(environment);
@@ -1765,9 +2476,15 @@ static int scene_init(void)
 		GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
 	C3D_TexEnvFunc(environment, C3D_Both, GPU_MODULATE);
 
+	environment = C3D_GetTexEnv(1);
+	C3D_TexEnvInit(environment);
+	C3D_TexEnvSrc(environment, C3D_Both,
+		GPU_TEXTURE1, GPU_PREVIOUS, 0);
+	C3D_TexEnvFunc(environment, C3D_Both, GPU_MODULATE);
+
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	C3D_CullFace(GPU_CULL_NONE);
-	C3D_AlphaTest(true, GPU_GREATER, 32);
+	C3D_AlphaTest(false, GPU_GEQUAL, 26);
 
 	return 1;
 }
@@ -1879,22 +2596,22 @@ static void scene_draw(void)
 		obj = &s_scene_objects[index];
 		model = &s_models[obj->model_id];
 
-		if (s_draw_calls + model->batch_count >= MAX_FRAME_DRAW_CALLS)
-			break;
-
 		Mtx_Multiply(&model_view, &view_matrix, &obj->world_matrix);
 		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_model_view_location, &model_view);
 
 		if (last_model != model)
 		{
 			BufInfo_Init(C3D_GetBufInfo());
-			BufInfo_Add(C3D_GetBufInfo(), model->vertices, sizeof(Vertex), 3, 0x210);
+			BufInfo_Add(C3D_GetBufInfo(), model->vertices, sizeof(Vertex), 4, 0x3210);
 			last_model = model;
 		}
 
 		for (b = 0; b < model->batch_count; ++b)
 		{
 			const DrawBatch *batch = &model->batches[b];
+
+			if (s_draw_calls >= MAX_FRAME_DRAW_CALLS)
+				break;
 
 			/* Faces sans texture ni lightmap = volumes d'aide invisibles : on ne les dessine pas */
 			if (batch->texture_id == NO_TEXTURE && batch->light_texture_id == NO_TEXTURE)
@@ -1904,6 +2621,17 @@ static void scene_draw(void)
 				&& (uint32_t)batch->texture_slot < s_texture_cache_count
 				&& s_texture_cache[batch->texture_slot].state == 1)
 			{
+				uint32_t point_flag = batch->texture_kind == 2
+					? FTX_FLAG_LIGHTMAP_POINT : FTX_FLAG_TEXTURE_POINT;
+				GPU_TEXTURE_FILTER_PARAM filter =
+					(batch->face_flags & point_flag)
+					? GPU_NEAREST : GPU_LINEAR;
+				C3D_TexSetFilter(
+					&s_texture_cache[batch->texture_slot].texture,
+					filter, filter);
+				C3D_TexSetFilterMipmap(
+					&s_texture_cache[batch->texture_slot].texture,
+					filter);
 				C3D_TexBind(0, &s_texture_cache[batch->texture_slot].texture);
 			}
 			else if (s_white_texture_initialized)
@@ -1911,10 +2639,71 @@ static void scene_draw(void)
 				C3D_TexBind(0, &s_white_texture);
 			}
 
+			if (batch->light_texture_slot >= 0
+				&& (uint32_t)batch->light_texture_slot < s_texture_cache_count
+				&& s_texture_cache[batch->light_texture_slot].state == 1)
+			{
+				GPU_TEXTURE_FILTER_PARAM filter =
+					(batch->face_flags & FTX_FLAG_LIGHTMAP_POINT)
+					? GPU_NEAREST : GPU_LINEAR;
+				C3D_TexSetFilter(
+					&s_texture_cache[batch->light_texture_slot].texture,
+					filter, filter);
+				C3D_TexSetFilterMipmap(
+					&s_texture_cache[batch->light_texture_slot].texture,
+					filter);
+				C3D_TexBind(1,
+					&s_texture_cache[batch->light_texture_slot].texture);
+			}
+			else if (s_modulation_white_texture_initialized)
+			{
+				C3D_TexBind(1, &s_modulation_white_texture);
+			}
+
+			C3D_AlphaTest(
+				(batch->face_flags & FTX_FLAG_OPACITY_TEST) != 0,
+				GPU_GEQUAL, 26);
 			C3D_DrawElements(GPU_TRIANGLES, batch->index_count,
 				C3D_UNSIGNED_SHORT,
 				(uint16_t *)model->indices + batch->first_index);
 
+			s_drawn_triangles += batch->index_count / 3;
+			s_draw_calls++;
+		}
+		s_drawn_objects++;
+		if (s_draw_calls >= MAX_FRAME_DRAW_CALLS)
+			break;
+	}
+
+	/* === Dessin du modele permanent Agent 47 en mode 3eme personne === */
+	if (s_camera_mode == CAMERA_MODE_THIRD_PERSON
+		&& s_hitman_model_loaded && s_hitman_model.vertices
+		&& s_player.scene_obj_index >= 0
+		&& (uint32_t)s_player.scene_obj_index < s_scene_object_count)
+	{
+		const SceneObject *pobj = &s_scene_objects[s_player.scene_obj_index];
+		C3D_Mtx model_view;
+		uint32_t hb;
+		Mtx_Multiply(&model_view, &view_matrix, &pobj->world_matrix);
+		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, s_model_view_location, &model_view);
+		BufInfo_Init(C3D_GetBufInfo());
+		BufInfo_Add(C3D_GetBufInfo(), s_hitman_model.vertices, sizeof(Vertex), 4, 0x3210);
+		for (hb = 0; hb < s_hitman_model.batch_count; ++hb)
+		{
+			const DrawBatch *batch = &s_hitman_model.batches[hb];
+			if (s_draw_calls >= MAX_FRAME_DRAW_CALLS) break;
+			if (batch->texture_slot >= 0
+				&& (uint32_t)batch->texture_slot < s_texture_cache_count
+				&& s_texture_cache[batch->texture_slot].state == 1)
+				C3D_TexBind(0, &s_texture_cache[batch->texture_slot].texture);
+			else if (s_white_texture_initialized)
+				C3D_TexBind(0, &s_white_texture);
+			if (s_modulation_white_texture_initialized)
+				C3D_TexBind(1, &s_modulation_white_texture);
+			C3D_AlphaTest((batch->face_flags & FTX_FLAG_OPACITY_TEST) != 0, GPU_GEQUAL, 26);
+			C3D_DrawElements(GPU_TRIANGLES, batch->index_count,
+				C3D_UNSIGNED_SHORT,
+				(uint16_t *)s_hitman_model.indices + batch->first_index);
 			s_drawn_triangles += batch->index_count / 3;
 			s_draw_calls++;
 		}
@@ -1993,18 +2782,20 @@ static int count_models_to_load(void)
 	return count;
 }
 
-/* Charge la mission choisie dans le menu. Retourne 1 si OK. */
-static int start_mission(int index)
+/* Charge une mission, un menu ou une scene de cinematique. */
+static int start_named_scene(const char *scene_name, uint32_t frontend_state)
 {
 	char line[96];
 	int total_models;
 	int pass;
 
-	snprintf(s_mission_name, sizeof(s_mission_name), "%s", s_mission_names[index]);
+	snprintf(s_mission_name, sizeof(s_mission_name), "%s", scene_name);
+	s_frontend_scene = !is_primary_mission_name(scene_name);
+	s_frontend_state_id = frontend_state;
 	s_error[0] = '\0';
 	s_fail_logged = 0;
 
-	snprintf(line, sizeof(line), "Chargement de la mission %s", s_mission_name);
+	snprintf(line, sizeof(line), "Chargement de %s", s_mission_name);
 	log_message(line);
 
 	/* --- Phase 1 : lecture de la scene (rapide) --- */
@@ -2067,6 +2858,18 @@ static int start_mission(int index)
 	}
 
 	return 1;
+}
+
+static int start_mission(int index)
+{
+	return start_named_scene(s_mission_names[index], 0);
+}
+
+static int switch_named_scene(const char *scene_name, uint32_t frontend_state)
+{
+	render_blank_frame();
+	scene_unload();
+	return start_named_scene(scene_name, frontend_state);
 }
 
 static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
@@ -2170,13 +2973,73 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 
 				tx = s_player.position[0] + move_x;
 				tz = s_player.position[2] + move_z;
-				if (!check_player_collision(tx, s_player.position[1], s_player.position[2], 35.0f))
-					s_player.position[0] = tx;
-				if (!check_player_collision(s_player.position[0], s_player.position[1], tz, 35.0f))
-					s_player.position[2] = tz;
+				{
+					float new_y;
+					/* Deplacement X : verifie collision + franchissement de marche */
+					if (can_move_to(s_player.position[0], s_player.position[1], s_player.position[2],
+						tx, s_player.position[2], &new_y))
+					{
+						s_player.position[0] = tx;
+						if (new_y > s_player.position[1] && new_y <= s_player.position[1] + STEP_UP)
+							s_player.position[1] = new_y + PLAYER_GROUND_CLEARANCE;
+					}
+					/* Deplacement Z */
+					if (can_move_to(s_player.position[0], s_player.position[1], s_player.position[2],
+						s_player.position[0], tz, &new_y))
+					{
+						s_player.position[2] = tz;
+						if (new_y > s_player.position[1] && new_y <= s_player.position[1] + STEP_UP)
+							s_player.position[1] = new_y + PLAYER_GROUND_CLEARANCE;
+					}
+				}
 			}
 		}
 
+		/* Echelle : detection et escalade */
+		{
+			int near_ladder = 0;
+			const SceneObject *ladder_obj = NULL;
+			float dummy_ground;
+			ground_height_ex(s_player.position[0], s_player.position[1], s_player.position[2],
+				&dummy_ground, NULL, NULL, NULL, &near_ladder, &ladder_obj);
+
+			if (near_ladder && ladder_obj)
+			{
+				if (!s_player.is_climbing && (abs(cpad.dy) > 40 || (keys_down & KEY_X)))
+					s_player.is_climbing = 1;
+				if (s_player.is_climbing)
+				{
+					s_player.ladder_top_y    = ladder_obj->bounds[4];
+					s_player.ladder_bottom_y = ladder_obj->bounds[1];
+				}
+			}
+			else
+			{
+				s_player.is_climbing = 0;
+			}
+
+			if (s_player.is_climbing)
+			{
+				float climb_speed = 300.0f * delta_seconds;
+				if (abs(cpad.dy) > 15)
+					s_player.position[1] += (float)cpad.dy / 156.0f * climb_speed;
+				s_player.vy = 0.0f;
+				if (s_player.position[1] >= s_player.ladder_top_y + 10.0f)
+				{
+					s_player.position[1] = s_player.ladder_top_y + PLAYER_GROUND_CLEARANCE;
+					s_player.is_climbing = 0;
+				}
+				if (s_player.position[1] < s_player.ladder_bottom_y)
+				{
+					s_player.position[1] = s_player.ladder_bottom_y + PLAYER_GROUND_CLEARANCE;
+					s_player.is_climbing = 0;
+				}
+			}
+		}
+
+		/* Saut (seulement si pas sur echelle) */
+		if ((keys_down & KEY_X) && player_is_grounded())
+			s_player.vy = PLAYER_JUMP_SPEED;
 		player_update_vertical(delta_seconds);
 
 		if (s_player.scene_obj_index >= 0 && (uint32_t)s_player.scene_obj_index < s_scene_object_count)
@@ -2251,34 +3114,86 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 	}
 }
 
-static void print_menu(int selected, const char *message)
+static void print_menu(MenuPage page, int selected, const char *message)
 {
-	int first, last, row;
+	static const char *main_entries[] = {
+		"Jouer (indisponible)",
+		"Nouveau jeu (aperçu)",
+		"Charger (aperçu)",
+		"Explorer les missions",
+		"Cinematiques",
+		"Options",
+		"Credits",
+		"Intro",
+		"Quitter"
+	};
+	static const char *option_entries[] = {
+		"Affichage",
+		"Son",
+		"Commandes",
+		"Graphismes"
+	};
+	int item_count = 0;
+	int row;
 
 	printf("\x1b[1;1H");
 	printf("=== Hitman: Codename 47 ===\x1b[K\n");
-	printf("Choisis une mission (%d) :\x1b[K\n\n", s_mission_count);
-
-	first = selected - 7;
-	if (first > s_mission_count - 15)
-		first = s_mission_count - 15;
-	if (first < 0)
-		first = 0;
-	last = first + 15;
-	if (last > s_mission_count)
-		last = s_mission_count;
-
-	for (row = first; row < first + 15; ++row)
+	switch (page)
 	{
-		if (row < last)
+	case MENU_PAGE_MAIN:
+		printf("Menu principal - navigation apercu\x1b[K\n\n");
+		item_count = (int)(sizeof(main_entries) / sizeof(main_entries[0]));
+		for (row = 0; row < item_count; ++row)
+			printf("%c %s\x1b[K\n", row == selected ? '>' : ' ', main_entries[row]);
+		break;
+	case MENU_PAGE_MISSIONS:
+		printf("Explorateur de missions (%d scenes)\x1b[K\n\n", s_mission_count);
+		item_count = s_mission_count;
+		for (row = 0; row < item_count; ++row)
 			printf("%c %-34s\x1b[K\n", row == selected ? '>' : ' ', s_mission_names[row]);
-		else
-			printf("\x1b[K\n");
+		break;
+	case MENU_PAGE_CUTSCENES:
+		printf("Cinematiques converties (%d)\x1b[K\n\n", s_cutscene_count);
+		item_count = s_cutscene_count > 0 ? s_cutscene_count : 1;
+		for (row = 0; row < item_count; ++row)
+			printf("%c %-.34s\x1b[K\n", row == selected ? '>' : ' ',
+				s_cutscene_count > 0 ? s_cutscene_names[row] : "Aucune scene convertie");
+		break;
+	case MENU_PAGE_OPTIONS:
+		printf("Options - pages d'origine\x1b[K\n\n");
+		item_count = (int)(sizeof(option_entries) / sizeof(option_entries[0]));
+		for (row = 0; row < item_count; ++row)
+			printf("%c %s\x1b[K\n", row == selected ? '>' : ' ', option_entries[row]);
+		break;
+	case MENU_PAGE_CREDITS:
+		printf("Credits\x1b[K\n\n");
+		printf("Page de credits originale (aperçu)\x1b[K\n");
+		break;
+	case MENU_PAGE_CUTSCENE_VIEW:
+		printf("Apercu de la scene\x1b[K\n\n");
+		if (selected >= 0 && selected < s_cutscene_count)
+			printf("%s\x1b[K\n", s_cutscene_names[selected]);
+		printf("La lecture des animations n'est pas encore geree.\x1b[K\n");
+		break;
+	default:
+		printf("Sous-menu d'origine (aperçu)\x1b[K\n\n");
+		printf("Les commandes du menu ne sont pas encore connectees.\x1b[K\n");
+		break;
 	}
 
 	printf("\x1b[K\n");
-	printf("Haut/Bas : choisir  Gauche/Droite : +-10\x1b[K\n");
-	printf("A : jouer          START : quitter\x1b[K\n");
+	if (page == MENU_PAGE_MAIN || page == MENU_PAGE_OPTIONS
+		|| page == MENU_PAGE_CUTSCENES || page == MENU_PAGE_MISSIONS)
+		printf("Haut/Bas : choisir  Gauche/Droite : +-10\x1b[K\n");
+	else
+		printf("B : retour\x1b[K\n");
+	if (page == MENU_PAGE_CUTSCENE_VIEW)
+		printf("B : liste des scenes\x1b[K\n");
+	else if (page == MENU_PAGE_MISSIONS)
+		printf("A : charger la scene  B : menu principal\x1b[K\n");
+	else
+		printf("A : selectionner  B : retour\x1b[K\n");
+	printf("START : quitter\x1b[K\n");
 	printf("\x1b[K\n");
 	printf("%.39s\x1b[K\n", message);
 	printf("\x1b[K\n");
@@ -2303,6 +3218,10 @@ static void print_hud(unsigned int fps)
 		(unsigned long)s_tex_loaded, (unsigned long)s_tex_failed);
 	printf("Mem GPU libre: %lu Ko\x1b[K\n\x1b[K\n",
 		(unsigned long)(linearSpaceFree() / 1024));
+	printf("Sol : ny=%.2f %s%s\x1b[K\n",
+		s_player.ground_ny,
+		s_player.on_steep_slope ? "[PENTE] " : "",
+		s_player.is_climbing   ? "[ECHELLE]" : "");
 
 	printf("SELECT: mode 47 / cam libre\x1b[K\n");
 	printf("A     : brouillard on/off\x1b[K\n");
@@ -2311,6 +3230,7 @@ static void print_hud(unsigned int fps)
 	{
 		printf("Pad   : deplacer 47\x1b[K\n");
 		printf("B     : courir\x1b[K\n");
+		printf("X     : sauter\x1b[K\n");
 		printf("C/Croix: tourner la camera\x1b[K\n");
 	}
 	else
@@ -2332,7 +3252,10 @@ int main(void)
 	unsigned int fps = 0;
 	int engine_ok = 0;
 	int in_menu = 1;
+	int menu_scene_visible = 0;
 	int selected = 0;
+	int menu_return_selection = 0;
+	MenuPage menu_page = MENU_PAGE_MISSIONS;
 	char menu_msg[256] = "";
 	int i;
 
@@ -2388,10 +3311,24 @@ int main(void)
 				if (strcmp(s_mission_names[i], DEFAULT_MISSION) == 0)
 					selected = i;
 			}
+			if (s_frontend_main_available
+				&& start_named_scene("Frontend_Main", FRONTEND_STATE_MAIN))
+			{
+				menu_page = MENU_PAGE_MAIN;
+				menu_scene_visible = 1;
+				selected = 0;
+			}
+			else
+			{
+				menu_page = MENU_PAGE_MISSIONS;
+				menu_scene_visible = 0;
+				if (s_frontend_main_available)
+					snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+			}
 		}
 	}
 
-	if (!engine_ok)
+	if (!engine_ok && !menu_msg[0])
 		snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
 
 	fps_start = osGetTime();
@@ -2425,34 +3362,221 @@ int main(void)
 
 			if (engine_ok)
 			{
-				if (keys_down & KEY_DDOWN)
-					selected = (selected + 1) % s_mission_count;
-				if (keys_down & KEY_DUP)
-					selected = (selected + s_mission_count - 1) % s_mission_count;
-				if (keys_down & KEY_DRIGHT)
+				int item_count = 1;
+				if (menu_page == MENU_PAGE_MAIN)
+					item_count = 9;
+				else if (menu_page == MENU_PAGE_MISSIONS)
+					item_count = s_mission_count;
+				else if (menu_page == MENU_PAGE_CUTSCENES)
+					item_count = s_cutscene_count;
+				else if (menu_page == MENU_PAGE_OPTIONS)
+					item_count = 4;
+
+				if (menu_page == MENU_PAGE_MAIN || menu_page == MENU_PAGE_MISSIONS
+					|| menu_page == MENU_PAGE_CUTSCENES || menu_page == MENU_PAGE_OPTIONS)
 				{
-					selected += 10;
-					if (selected >= s_mission_count)
-						selected = s_mission_count - 1;
-				}
-				if (keys_down & KEY_DLEFT)
-				{
-					selected -= 10;
-					if (selected < 0)
-						selected = 0;
+					if (item_count < 1)
+						item_count = 1;
+					if (keys_down & KEY_DDOWN)
+						selected = (selected + 1) % item_count;
+					if (keys_down & KEY_DUP)
+						selected = (selected + item_count - 1) % item_count;
+					if (keys_down & KEY_DRIGHT)
+					{
+						selected += 10;
+						if (selected >= item_count)
+							selected = item_count - 1;
+					}
+					if (keys_down & KEY_DLEFT)
+					{
+						selected -= 10;
+						if (selected < 0)
+							selected = 0;
+					}
 				}
 
-				if (keys_down & KEY_A)
+				if (keys_down & KEY_B)
 				{
+					if (menu_page == MENU_PAGE_CUTSCENE_VIEW)
+					{
+						if (s_frontend_main_available
+							&& switch_named_scene("Frontend_Main", FRONTEND_STATE_SELECT_LEVEL))
+							menu_scene_visible = 1;
+						else
+							menu_scene_visible = 0;
+						menu_page = MENU_PAGE_CUTSCENES;
+					}
+					else if (menu_page == MENU_PAGE_MISSIONS
+						|| menu_page == MENU_PAGE_CUTSCENES
+						|| menu_page == MENU_PAGE_OPTIONS
+						|| menu_page == MENU_PAGE_CREDITS
+						|| menu_page == MENU_PAGE_SUBPAGE)
+					{
+						if (s_frontend_main_available
+							&& switch_named_scene("Frontend_Main", FRONTEND_STATE_MAIN))
+						{
+							menu_scene_visible = 1;
+							menu_page = MENU_PAGE_MAIN;
+							selected = menu_return_selection;
+						}
+						else if (menu_page == MENU_PAGE_MISSIONS)
+						{
+							menu_page = MENU_PAGE_MISSIONS;
+							menu_scene_visible = 0;
+						}
+					}
+					menu_msg[0] = '\0';
+					printf("\x1b[2J");
+					previous_frame_time = osGetTime();
+					frames = 0;
+					fps_start = previous_frame_time;
+				}
+
+				if ((keys_down & KEY_A) && menu_page == MENU_PAGE_MAIN)
+				{
+					switch (selected)
+					{
+					case 0:
+						snprintf(menu_msg, sizeof(menu_msg),
+							"Le lancement du jeu n'est pas encore implemente.");
+						break;
+					case 1:
+					case 2:
+					case 7:
+					{
+						uint32_t state = selected == 1 ? FRONTEND_STATE_NEW_GAME
+							: selected == 2 ? FRONTEND_STATE_LOAD_GAME
+							: FRONTEND_STATE_INTRO;
+						menu_return_selection = selected;
+						if (switch_named_scene("Frontend_Main", state))
+						{
+							menu_scene_visible = 1;
+							menu_page = MENU_PAGE_SUBPAGE;
+							menu_msg[0] = '\0';
+						}
+						else
+						{
+							menu_scene_visible = 0;
+							snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+						}
+						break;
+					}
+					case 3:
+						menu_return_selection = selected;
+						menu_page = MENU_PAGE_MISSIONS;
+						selected = 0;
+						if (s_frontend_main_available
+							&& switch_named_scene("Frontend_Main", FRONTEND_STATE_SELECT_LEVEL))
+							menu_scene_visible = 1;
+						else
+							menu_scene_visible = 0;
+						break;
+					case 4:
+						menu_return_selection = selected;
+						menu_page = MENU_PAGE_CUTSCENES;
+						selected = 0;
+						if (s_frontend_main_available
+							&& switch_named_scene("Frontend_Main", FRONTEND_STATE_SELECT_LEVEL))
+							menu_scene_visible = 1;
+						else
+							menu_scene_visible = 0;
+						break;
+					case 5:
+						menu_return_selection = selected;
+						menu_page = MENU_PAGE_OPTIONS;
+						selected = 0;
+						if (switch_named_scene("Frontend_Options", FRONTEND_STATE_DISPLAY))
+						{
+							menu_scene_visible = 1;
+							menu_msg[0] = '\0';
+						}
+						else
+						{
+							menu_scene_visible = 0;
+							snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+						}
+						break;
+					case 6:
+						menu_return_selection = selected;
+						menu_page = MENU_PAGE_CREDITS;
+						if (switch_named_scene("Frontend_Main", FRONTEND_STATE_CREDITS))
+						{
+							menu_scene_visible = 1;
+							menu_msg[0] = '\0';
+						}
+						else
+							snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+						break;
+					case 8:
+						break;
+					}
+					if (selected == 8)
+					{
+						in_menu = 0;
+						selected = 0;
+						break;
+					}
+				}
+				else if ((keys_down & KEY_A) && menu_page == MENU_PAGE_MISSIONS
+					&& selected < s_mission_count)
+				{
+					render_blank_frame();
+					scene_unload();
 					if (start_mission(selected))
 					{
 						in_menu = 0;
+						menu_scene_visible = 0;
+						menu_msg[0] = '\0';
+					}
+					else
+						snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+				}
+				else if ((keys_down & KEY_A) && menu_page == MENU_PAGE_CUTSCENES
+					&& selected < s_cutscene_count)
+				{
+					if (switch_named_scene(s_cutscene_names[selected], UINT32_MAX))
+					{
+						menu_scene_visible = 1;
+						menu_page = MENU_PAGE_CUTSCENE_VIEW;
+						menu_msg[0] = '\0';
+					}
+					else
+						snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+				}
+				else if ((keys_down & KEY_A) && menu_page == MENU_PAGE_OPTIONS)
+				{
+					static const uint32_t option_states[] = {
+						FRONTEND_STATE_DISPLAY, FRONTEND_STATE_SOUND,
+						FRONTEND_STATE_CONTROLS, FRONTEND_STATE_GRAPHICS
+					};
+					if (switch_named_scene("Frontend_Options", option_states[selected]))
+					{
+						menu_scene_visible = 1;
 						menu_msg[0] = '\0';
 					}
 					else
 					{
+						menu_scene_visible = 0;
 						snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
 					}
+				}
+				else if ((keys_down & KEY_A) && menu_page == MENU_PAGE_CREDITS)
+				{
+					if (switch_named_scene("Frontend_Main", FRONTEND_STATE_MAIN))
+					{
+						menu_scene_visible = 1;
+						menu_page = MENU_PAGE_MAIN;
+						selected = 6;
+					}
+					else
+					{
+						menu_scene_visible = 0;
+						snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+					}
+				}
+
+				if (keys_down & KEY_A)
+				{
 					printf("\x1b[2J");
 					previous_frame_time = osGetTime();
 					frames = 0;
@@ -2471,7 +3595,19 @@ int main(void)
 				render_blank_frame();
 				scene_unload();
 				in_menu = 1;
+				menu_scene_visible = 0;
+				menu_page = s_frontend_main_available
+					? MENU_PAGE_MAIN : MENU_PAGE_MISSIONS;
+				selected = menu_page == MENU_PAGE_MAIN ? 0 : selected;
 				menu_msg[0] = '\0';
+				if (menu_page == MENU_PAGE_MAIN
+					&& start_named_scene("Frontend_Main", FRONTEND_STATE_MAIN))
+					menu_scene_visible = 1;
+				else if (menu_page == MENU_PAGE_MAIN)
+				{
+					menu_page = MENU_PAGE_MISSIONS;
+					snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+				}
 				printf("\x1b[2J");
 			}
 			else
@@ -2514,19 +3650,19 @@ int main(void)
 				C3D_RenderTargetClear(s_top_target, C3D_CLEAR_ALL,
 					CLEAR_COLOR, 0);
 				C3D_FrameDrawOn(s_top_target);
-				if (!in_menu)
+				if (!in_menu || menu_scene_visible)
 					scene_draw();
 			}
 			C3D_FrameEnd(0);
 		}
 
 		if (in_menu)
-			print_menu(selected, menu_msg);
+			print_menu(menu_page, selected, menu_msg);
 		else
 			print_hud(fps);
 	}
 
-	if (!in_menu)
+	if (!in_menu || menu_scene_visible)
 		render_blank_frame();
 	scene_exit();
 	irrstExit();

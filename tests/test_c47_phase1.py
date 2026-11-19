@@ -1,7 +1,9 @@
-import sys
+import hashlib
 import struct
+import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -9,6 +11,7 @@ from tools.c47_phase1 import (
     Chunk,
     FormatError,
     _write_obj,
+    _skin_mesh,
     decode_ima_adpcm,
     parse_chunk,
     parse_pathfinder,
@@ -19,6 +22,7 @@ from tools.c47_phase1 import (
     texture_rgba,
 )
 from tools.c47conv import (
+    FRONTEND_STATE_IDS,
     MODEL_BATCH,
     MODEL_HEADER,
     MODEL_VERTEX,
@@ -26,10 +30,17 @@ from tools.c47conv import (
     SCENE_HEADER,
     SCENE_OBJECT,
     _mission_texture_sources,
+    _frontend_archives,
+    _frontend_state,
     _mesh_binary,
+    _runtime_matrix,
+    _runtime_position,
     _write_scene,
     _texture_dimensions,
+    _texture_asset_digest,
     _texture_encoding,
+    _texture_mipmap_levels,
+    _texture_vram_bytes,
 )
 
 
@@ -60,6 +71,62 @@ def make_texture(tag, payload, width=4, height=4):
     return parse_texture(Chunk(int.from_bytes(tag.encode("ascii"), "big"), len(data), data))
 
 
+class FrontendConversionTests(unittest.TestCase):
+    def test_discovers_only_frontend_and_convertible_cutscene_archives(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            game_root = Path(temporary_directory)
+            (game_root / "Intro.zip").touch()
+            (game_root / "OptionsScreen.zip").touch()
+            cutscenes = game_root / "Cutscenes"
+            scene_archive = cutscenes / "Intro" / "Intro.zip"
+            common_archive = cutscenes / "FlashBacks" / "FlashBacks.zip"
+            scene_archive.parent.mkdir(parents=True)
+            common_archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(scene_archive, "w") as archive:
+                archive.writestr("Pack.SPK", b"scene")
+            with zipfile.ZipFile(common_archive, "w") as archive:
+                archive.writestr("shared.bin", b"common assets")
+
+            archives = _frontend_archives(game_root)
+
+        self.assertEqual(
+            [name for name, _ in archives],
+            ["Frontend_Main", "Frontend_Options", "Cutscene_Intro_Intro"],
+        )
+
+    def test_frontend_state_is_taken_from_scene_path(self):
+        self.assertEqual(FRONTEND_STATE_IDS["StateMain"], 1)
+        self.assertEqual(_frontend_state({"path": ("Intro", "StateDisplay")}), 11)
+        self.assertEqual(_frontend_state({"path": ("Cutscene", "Scene")}), 0)
+
+    def test_frontend_state_is_written_into_scene_flags(self):
+        identity = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        scene = {
+            "objects": [
+                {
+                    "type": 1,
+                    "flags": 0,
+                    "path": ("StateMain", "Logo"),
+                    "matrix": identity,
+                    "mesh": None,
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "frontend.c47s"
+            _write_scene(path, scene, {}, [], frontend=True)
+            data = path.read_bytes()
+
+        header = SCENE_HEADER.unpack_from(data)
+        object_row = SCENE_OBJECT.unpack_from(data, header[9])
+        self.assertEqual(object_row[6], FRONTEND_STATE_IDS["StateMain"] << 1)
+
+
 class ChunkReaderTests(unittest.TestCase):
     def test_reads_plain_chunk(self):
         chunk = parse_chunk(pack_chunk("DATA", b"hello"))
@@ -76,6 +143,102 @@ class ChunkReaderTests(unittest.TestCase):
         chunk = reconstruct_pack(packed, repeat)
         self.assertEqual(chunk.name, "TEST")
         self.assertEqual(chunk.multi_data, [struct.pack("<I", 0x12345678) + b"payload"])
+
+    def test_applies_static_bone_weights_and_vertex_remaps(self):
+        bone_transform = struct.pack(
+            "<12d",
+            10.0, 0.0, 0.0,
+            0.0, 0.0, 1.0,
+            0.0, 1.0, 0.0,
+            1.0, 0.0, 0.0,
+        )
+        bone_info = struct.pack("<HH7d16s", 0xFFFF, 0, *([0.0] * 7), b"root")
+        extension = Chunk(
+            int.from_bytes(b"HEAD", "big"),
+            0,
+            children=[
+                Chunk(int.from_bytes(b"LCHE", "big"), 0, struct.pack("<4I", 1, 0, 0, 2)),
+                Chunk(int.from_bytes(b"HMTX", "big"), 0, multi_data=[bone_transform]),
+                Chunk(int.from_bytes(b"HPRE", "big"), 0, bone_info),
+                Chunk(int.from_bytes(b"HPTS", "big"), 0, struct.pack("<H", 2)),
+                Chunk(
+                    int.from_bytes(b"HPVD", "big"),
+                    0,
+                    struct.pack("<IfIf", 0, 0.25, 0xC0000001, 0.75),
+                ),
+                Chunk(int.from_bytes(b"VRMP", "big"), 0, struct.pack("<III", 1, 3, 0)),
+            ],
+        )
+        mesh = {
+            "key": (1, 2, 3),
+            "vertices": [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)],
+        }
+
+        skinned = _skin_mesh(mesh, extension)
+
+        self.assertIsNotNone(skinned)
+        self.assertEqual(skinned["vertices"], [(11.5, 0.0, 0.0)] * 2)
+        self.assertTrue(skinned["skinning_applied"])
+
+    def test_composes_parent_and_child_bone_transforms(self):
+        def translated_bone(x):
+            return struct.pack(
+                "<12d",
+                x, 0.0, 0.0,
+                0.0, 0.0, 1.0,
+                0.0, 1.0, 0.0,
+                1.0, 0.0, 0.0,
+            )
+
+        extension = Chunk(
+            int.from_bytes(b"HEAD", "big"),
+            0,
+            children=[
+                Chunk(int.from_bytes(b"LCHE", "big"), 0, struct.pack("<4I", 2, 0, 0, 2)),
+                Chunk(
+                    int.from_bytes(b"HMTX", "big"),
+                    0,
+                    multi_data=[translated_bone(10.0), translated_bone(2.0)],
+                ),
+                Chunk(
+                    int.from_bytes(b"HPRE", "big"),
+                    0,
+                    struct.pack(
+                        "<HH7d16sHH7d16s",
+                        0xFFFF, 0, *([0.0] * 7), b"root",
+                        0, 0, *([0.0] * 7), b"child",
+                    ),
+                ),
+                Chunk(int.from_bytes(b"HPTS", "big"), 0, struct.pack("<2H", 1, 2)),
+                Chunk(
+                    int.from_bytes(b"HPVD", "big"),
+                    0,
+                    struct.pack(
+                        "<IfIfIfIf",
+                        0, 1.0, 0x80000000, 0.0,
+                        1, 1.0, 0xC0000001, 0.0,
+                    ),
+                ),
+                Chunk(int.from_bytes(b"VRMP", "big"), 0, struct.pack("<I", 0)),
+            ],
+        )
+        mesh = {"vertices": [(0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]}
+
+        skinned = _skin_mesh(mesh, extension)
+
+        self.assertIsNotNone(skinned)
+        self.assertEqual(skinned["vertices"], [(10.0, 0.0, 0.0), (12.0, 0.0, 0.0)])
+
+    def test_rejects_incomplete_skinning_extension(self):
+        extension = Chunk(
+            int.from_bytes(b"HEAD", "big"),
+            0,
+            children=[
+                Chunk(int.from_bytes(b"LCHE", "big"), 0, struct.pack("<I", 1)),
+            ],
+        )
+        with self.assertRaisesRegex(FormatError, "missing a required bone chunk"):
+            _skin_mesh({"vertices": [(0.0, 0.0, 0.0)]}, extension)
 
     def test_decodes_indexed_texture_pixels_with_rgba_palette(self):
         texture = {
@@ -193,6 +356,80 @@ class ChunkReaderTests(unittest.TestCase):
 
         self.assertEqual(faces, ["f 1 2 3", "f 4 5 6"])
 
+    def test_obj_keeps_triangle_and_quad_materials_in_source_order(self):
+        identity = (
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        rgba = bytes((255, 255, 255, 255))
+        mesh = {
+            "vertices": [
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (1.0, 1.0, 0.0),
+                (0.0, 1.0, 0.0),
+            ],
+            "triangles": [0, 2, 4],
+            "quads": [0, 2, 4, 6],
+            "ftx_faces": [
+                (0x0020, 0, 10, 0, 0, 0),
+                (0x0020, 0, 20, 0, 0, 0),
+            ],
+            "uv_data": [
+                0.0, 0.0,
+                1.0, 0.0,
+                1.0, 1.0,
+                9.0, 9.0,
+                0.1, 0.2,
+                0.3, 0.4,
+                0.5, 0.6,
+                0.7, 0.8,
+            ],
+            "invalid_uv_values": 0,
+        }
+        scene = {
+            "objects": [
+                {
+                    "name": "mixed",
+                    "path": ("mixed",),
+                    "matrix": identity,
+                    "mesh": mesh,
+                }
+            ],
+            "meshes": [mesh],
+            "textures": {
+                texture_id: {
+                    "width": 1,
+                    "height": 1,
+                    "format": "RGBA",
+                    "mips": [rgba],
+                }
+                for texture_id in (10, 20)
+            },
+            "light_textures": {},
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output = Path(temporary_directory)
+            _write_obj(scene, output)
+            lines = (output / "C1_1.obj").read_text(encoding="utf-8").splitlines()
+
+        materials = [line for line in lines if line.startswith("usemtl ")]
+        faces = [line for line in lines if line.startswith("f ")]
+        self.assertEqual(
+            materials,
+            ["usemtl texture_10", "usemtl texture_20"],
+        )
+        self.assertEqual(
+            faces,
+            [
+                "f 1/1 2/2 3/3",
+                "f 1/4 2/5 3/6",
+                "f 1/4 3/6 4/7",
+            ],
+        )
+
 
 class New3dsConverterTests(unittest.TestCase):
     def test_texture_limits_and_selects_compact_alpha_format(self):
@@ -202,11 +439,28 @@ class New3dsConverterTests(unittest.TestCase):
         self.assertEqual(_texture_encoding(bytes((20, 30, 40, 0))), ("rgba5551", 2))
         self.assertEqual(_texture_encoding(bytes((20, 30, 40, 128))), ("rgba4", 3))
 
+    def test_texture_mip_chain_stops_at_hardware_minimum(self):
+        self.assertEqual(_texture_mipmap_levels(8, 8), 0)
+        self.assertEqual(_texture_mipmap_levels(256, 64), 3)
+        self.assertEqual(_texture_vram_bytes(256, 64), 43520)
+
+    def test_texture_asset_identity_includes_mipmap_recipe(self):
+        rgba = bytes((20, 30, 40, 255))
+        old_identity = hashlib.sha256(
+            struct.pack("<HHB", 8, 8, 1) + rgba
+        ).hexdigest()[:24]
+        self.assertNotEqual(_texture_asset_digest(8, 8, 1, rgba), old_identity)
+        self.assertEqual(
+            _texture_asset_digest(8, 8, 1, rgba),
+            _texture_asset_digest(8, 8, 1, rgba),
+        )
+
     def test_resolves_base_texture_fallbacks_from_light_pack(self):
         base_texture = {"name": "base"}
         light_texture = {"name": "light"}
+        fallback_light_texture = {"name": "light fallback"}
         scene = {
-            "textures": {1: base_texture},
+            "textures": {1: base_texture, 5: fallback_light_texture},
             "light_textures": {2: light_texture, 3: light_texture},
             "meshes": [
                 {
@@ -226,12 +480,10 @@ class New3dsConverterTests(unittest.TestCase):
         self.assertIs(textures[(1, 1)], base_texture)
         self.assertIs(textures[(2, 2)], light_texture)
         self.assertIs(textures[(2, 3)], light_texture)
+        self.assertIs(textures[(1, 5)], fallback_light_texture)
         self.assertEqual(
             unresolved,
-            [
-                {"kind": "base", "texture_id": 4},
-                {"kind": "lightmap", "texture_id": 5},
-            ],
+            [{"kind": "base", "texture_id": 4}],
         )
 
     def test_model_groups_faces_by_material_and_quantizes_attributes(self):
@@ -283,6 +535,22 @@ class New3dsConverterTests(unittest.TestCase):
         position_scale = ranges[3:6]
         reconstructed_x = position_origin[0] + first_vertex[0] * position_scale[0]
         self.assertAlmostEqual(reconstructed_x, -4.0, delta=position_scale[0])
+        self.assertEqual(_runtime_position((1.0, 2.0, 3.0)), (1.0, 2.0, 3.0))
+        self.assertEqual(ranges[1], 5.0)
+        self.assertEqual(ranges[2], 2.0)
+
+    def test_runtime_matrix_preserves_source_vertical_axis_and_translation(self):
+        source = (
+            (1.0, 2.0, 3.0, 0.0),
+            (4.0, 5.0, 6.0, 0.0),
+            (7.0, 8.0, 9.0, 0.0),
+            (10.0, 11.0, 12.0, 1.0),
+        )
+
+        self.assertEqual(
+            _runtime_matrix(source),
+            source,
+        )
 
     def test_model_preserves_lightmap_uvs_and_material_ids(self):
         mesh = {
@@ -313,6 +581,69 @@ class New3dsConverterTests(unittest.TestCase):
         self.assertNotEqual(vertex[5:7], (0, 0))
         self.assertEqual(vertex[7:], (255, 255, 255, 255))
 
+    def test_model_matches_source_lightmap_corner_order_and_color_table(self):
+        mesh = {
+            "vertices": [
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+            ],
+            "triangles": [0, 2, 4],
+            "quads": [],
+            "ftx_faces": [(0x02F0, 0, 42, 0xFFFF, 0, 1)],
+            "uv_data": [
+                0.0, 0.0,
+                1.0, 0.0,
+                1.0, 1.0,
+                0.0, 1.0,
+            ],
+            "light_uv_data": [
+                0.1, 0.2,
+                0.3, 0.4,
+                0.5, 0.6,
+                0.7, 0.8,
+            ],
+        }
+        colors = bytes(
+            (
+                255, 0, 0, 255,
+                0, 255, 0, 255,
+                0, 0, 255, 255,
+                255, 255, 0, 255,
+            )
+        )
+
+        data, _ = _mesh_binary(mesh, colors)
+
+        header = MODEL_HEADER.unpack_from(data)
+        vertex_count = header[3]
+        batch_count = header[5]
+        ranges = header[7:]
+        vertices_offset = MODEL_HEADER.size + batch_count * MODEL_BATCH.size
+        vertices = [
+            MODEL_VERTEX.unpack_from(data, vertices_offset + i * MODEL_VERTEX.size)
+            for i in range(vertex_count)
+        ]
+        light_uvs = [
+            (
+                ranges[10] + vertex[5] * ranges[12],
+                ranges[11] + vertex[6] * ranges[13],
+            )
+            for vertex in vertices
+        ]
+
+        self.assertEqual(
+            [vertex[7:] for vertex in vertices],
+            [
+                (255, 0, 0, 255),
+                (0, 255, 0, 255),
+                (255, 255, 0, 255),
+            ],
+        )
+        for actual, expected in zip(light_uvs, ((0.1, 0.2), (0.3, 0.4), (0.7, 0.8))):
+            self.assertAlmostEqual(actual[0], expected[0], places=4)
+            self.assertAlmostEqual(actual[1], expected[1], places=4)
+
     def test_scene_cells_reference_every_object(self):
         identity = (
             (1.0, 0.0, 0.0, 0.0),
@@ -320,7 +651,7 @@ class New3dsConverterTests(unittest.TestCase):
             (0.0, 0.0, 1.0, 0.0),
             (0.0, 0.0, 0.0, 1.0),
         )
-        translated = identity[:3] + ((5000.0, 0.0, 0.0, 1.0),)
+        translated = identity[:3] + ((0.0, 0.0, 5000.0, 1.0),)
         mesh = {"key": (7,)}
         scene = {
             "objects": [
@@ -352,6 +683,11 @@ class New3dsConverterTests(unittest.TestCase):
         self.assertEqual(object_count, 2)
         first_object = SCENE_OBJECT.unpack_from(data, object_offset)
         self.assertEqual(first_object[7], 0xFFFFFFFF)
+        second_object = SCENE_OBJECT.unpack_from(
+            data,
+            object_offset + SCENE_OBJECT.size,
+        )
+        self.assertEqual(second_object[8 + 14], 5000.0)
         self.assertGreaterEqual(cell_count, 2)
         self.assertEqual(object_offset, SCENE_HEADER.size)
         self.assertEqual(cell_offset, object_offset + 2 * SCENE_OBJECT.size)

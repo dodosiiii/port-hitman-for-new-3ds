@@ -28,6 +28,15 @@ stay in `build/phase1/`.
   sources in [c47edit](https://github.com/AdrienTD/c47edit) and
   [47tools](https://github.com/AdrienTD/47tools). They are independent
   observations, not copied parser code.
+- The rendering and character paths were also checked against `c47edit`'s
+  `video.cpp` and `texture.cpp`. Its renderer confirms per-material alpha
+  testing and static skinning from `LCHE`/`HMTX`/`HPRE`/`HPTS`/`HPVD`/`VRMP`.
+  The `47tools` SPK-to-Blender script exports static hierarchy and geometry;
+  it does not implement texture rendering or animation playback.
+- The public `re47` decompilation project reports its D3D renderer as
+  untouched, and `HMC47`'s texture-manager source remains a stub/TODO. None of
+  these projects provides a verified `.ANM` or `.MOR` player. Do not treat
+  their pack-loading code or static character pose as animation support.
 
 ## ZIP scene archives
 
@@ -184,8 +193,14 @@ line flag is `0x0400`.
 `PVER` positions are three `float32`s. The quad index slice starts at word 7
 and contains `4 * word[11]` `uint16`s; the triangle slice starts at word 8
 and contains `3 * word[12]` `uint16`s. For exported OBJ, each encoded vertex
-index selects `index >> 1` in the vertex array. Quads are triangulated as
-`(0,1,2)` and `(0,2,3)`.
+index selects `index >> 1` in the vertex array. The quad and triangle index
+arrays are separate; quads are triangulated as `(0,1,2)` and `(0,2,3)`.
+However, `PFTX` material records and their UV streams are ordered as all
+triangles followed by all quads. The reference renderer in
+[c47edit](https://github.com/AdrienTD/c47edit/blob/master/video.cpp) consumes
+them in that order. Keep the PFTX cursor separate from the PFAC arrays: using
+the quad-first order assigns valid textures and UVs to the wrong faces on mixed
+meshes, including vehicles and characters.
 
 At `PFTX` offset `word[9] - 1`, the record begins with three `uint32`s:
 texture-UV float index, lightmap-UV float index, and face count, followed by
@@ -193,8 +208,33 @@ six `uint16`s per face. Face flag bit mask `0x0030` indicates texture UVs;
 the texture ID is face field 2. Each textured face has four `(u,v)` float
 pairs (eight floats) in the order consumed by the mesh face array. Bit mask
 `0x00C0` indicates lightmap UVs; the second UV-float offset in the PFTX header
-indexes those arrays in `PUVC`. Child transform composition follows the
-editor's row-vector convention: `local * parent`.
+indexes those arrays in `PUVC`. The c47edit renderer consumes lightmap corners
+in the order `0, 1, 3, 2` (and `0, 1, 3` for triangles), unlike base-texture
+UVs, which use `0, 1, 2, 3`. The converter preserves that distinction.
+When a lightmap flag is set but its texture ID is `0xFFFF`, face field 5 is a
+one-based index into the first 2-pixel-wide RGBA chunk in `Pack.LGT`; its four
+RGBA entries become per-corner vertex colors. The runtime also uses the FTX
+point-sampling flags and applies alpha testing only when the `0x0200` opacity
+flag is present. Child transform composition follows the editor's row-vector
+convention: `local * parent`.
+
+### Static character skinning
+
+Character mesh vertices in `PVER` are not necessarily in a directly renderable
+pose. A skinned object's `PEXC` extension contains the `LCHE`, `HMTX`, `HPRE`,
+`HPTS`, `HPVD`, and `VRMP` chunks. `HPTS` assigns contiguous vertex ranges to
+bones; each bone's 4-by-3 double matrix is stored in `HMTX` multi-data, while
+`HPRE` stores the parent index. Rebuild each bone's global matrix from child to
+root, transform its vertex range, apply the weighted vertex combinations in
+`HPVD`, then apply the vertex copies in `VRMP`. The static converter now bakes
+this source pose into skinned meshes and keys each baked mesh by its extension,
+so shared geometry can use different skeleton data safely.
+
+This restores the characters' static proportions (for example, Agent 47's
+skinned mesh is about 181 source units tall instead of a roughly cubic,
+unskinned mesh). It does not evaluate `.ANM` or `.MOR` animation tracks; the
+character remains in the source skeleton pose until animation support is
+implemented.
 
 The C1_1 reader exported 3,506 renderable object instances, 1,711 unique mesh
 buffers, 57,594 triangles across unique meshes, and 158,911 triangles after
@@ -288,17 +328,25 @@ header size or flags:
 | `scene/*.c47n` (`C47N`) and `*.c47sc` (`C47B`) | `<4sHHIIIII>` header, `<4I>` named payload records (string offset, data offset, size, CRC32), string table and raw payloads. Navigation payloads are Pathfinder data; script payloads are SDL source, not compiled bytecode. |
 | `audio/*.c47a` (`C47A`) | `<4sHHII>` header followed by `<5I>` mono PCM track records (sample rate, sample count, byte offset, byte size, CRC32). The matching `.pcm` file contains signed 16-bit little-endian samples; track payloads are aligned to four bytes. |
 
-Models retain the source XYZ coordinate system and store per-model quantization
-ranges; they do not yet convert axes or fuse object instances. Base and
-lightmap UVs are separate 16-bit attributes. Vertex colors are white in shared
+Models preserve the game's source X/Y/Z coordinates. The source/editor and 3DS
+runtime are Y-up; the independent SPK-to-Blender importer swaps Y/Z only for
+Blender's Z-up convention. Object transforms therefore stay in the source basis
+as well. Models store per-model quantization ranges and are not fused across
+object instances. Base and lightmap UVs are separate 16-bit attributes. Vertex
+colors are white in shared
 mesh buffers; the source's per-object packed color is retained in each scene
 object. Textures are resized to powers of two from 8 to 1024 pixels and
-compiled by `tex3ds`. Texture lookup follows the source editor: base references
-are resolved from PAL first and fall back to LGT, while lightmap references use
-LGT. References absent from both applicable packs are listed in
-`unresolved_texture_references` in the report and have no emitted texture; for
-example C1_1 references lightmap ID 24, which is absent from its LGT pack. The
-renderer must tolerate unresolved texture references.
+compiled by `tex3ds` with Lanczos-filtered mipmaps down to the 3DS minimum
+texture level. Texture asset names include the mipmap recipe so refreshed
+assets cannot collide with older files compiled from the same base pixels.
+The runtime applies each face's point/linear sampling choice to the mip levels
+as well as the base image. Texture lookup follows the source
+editor: base references are resolved from PAL first and fall back to LGT;
+lightmap references are resolved from LGT first and fall back to PAL. When a
+face has both maps, the renderer samples the base texture and lightmap on
+separate UV channels and modulates them; lightmap-only faces use their lightmap
+UVs directly. References absent from both applicable packs are listed in
+`unresolved_texture_references` in the report and have no emitted texture.
 
 Collision records currently reuse `PROT` render meshes as approximate
 candidates, not verified collision surfaces. Pathfinder and SDL data are

@@ -41,6 +41,33 @@ VERSION = 1
 NO_MODEL = 0xFFFFFFFF
 NO_TEXTURE = 0xFFFFFFFF
 CELL_SIZE = 4096.0
+TEXTURE_ASSET_VARIANT = b"c47-t3x-mipmap-lanczos-v1\0"
+RUNTIME_POSITION_AXIS_ORDER = (0, 1, 2)
+RUNTIME_MATRIX_AXIS_ORDER = (0, 1, 2, 3)
+
+
+def _texture_asset_digest(
+    width: int,
+    height: int,
+    encoding_id: int,
+    rgba: bytes,
+) -> str:
+    identity = struct.pack("<HHB", width, height, encoding_id)
+    return hashlib.sha256(identity + TEXTURE_ASSET_VARIANT + rgba).hexdigest()[:24]
+
+
+def _runtime_position(position: tuple[float, float, float]) -> tuple[float, float, float]:
+    return tuple(position[axis] for axis in RUNTIME_POSITION_AXIS_ORDER)
+
+
+def _runtime_matrix(matrix: tuple) -> tuple:
+    return tuple(
+        tuple(
+            matrix[RUNTIME_MATRIX_AXIS_ORDER[row]][RUNTIME_MATRIX_AXIS_ORDER[column]]
+            for column in range(4)
+        )
+        for row in range(4)
+    )
 
 
 class ConversionCancelled(Exception):
@@ -63,6 +90,22 @@ AUDIO_HEADER = struct.Struct("<4sHHII")
 AUDIO_RECORD = struct.Struct("<5I")
 NAV_HEADER = struct.Struct("<4sHHIIIII")
 NAV_RECORD = struct.Struct("<4I")
+FRONTEND_STATE_IDS = {
+    "StateMain": 1,
+    "StateNewGame": 2,
+    "StateLoadGame": 3,
+    "StateSelectLevel": 4,
+    "StateCredits": 5,
+    "StateGfx": 6,
+    "StateSound": 7,
+    "StateIntro": 8,
+    "StateExit": 9,
+    "StateOverlay": 10,
+    "StateDisplay": 11,
+    "StateControls": 12,
+    "StateGFX": 13,
+    "StateMainMenu": 14,
+}
 
 
 def _string_table(values: Iterable[str]) -> tuple[bytes, dict[str, int]]:
@@ -88,6 +131,40 @@ def _mission_archive(game_root: Path, mission: str) -> Path:
     return matches[0]
 
 
+def _frontend_archives(game_root: Path) -> list[tuple[str, Path]]:
+    archives: list[tuple[str, Path]] = []
+    for package_name, filename in (
+        ("Frontend_Main", "Intro.zip"),
+        ("Frontend_Options", "OptionsScreen.zip"),
+    ):
+        path = game_root / filename
+        if path.is_file():
+            archives.append((package_name, path))
+
+    cutscene_root = game_root / "Cutscenes"
+    if cutscene_root.is_dir():
+        for path in sorted(cutscene_root.rglob("*.zip")):
+            with zipfile.ZipFile(path) as archive:
+                if "Pack.SPK" not in archive.namelist():
+                    continue
+            relative = path.relative_to(cutscene_root).with_suffix("")
+            package_name = "Cutscene_" + "_".join(relative.parts)
+            if len(package_name) >= 48:
+                raise FormatError(
+                    f"Cutscene package name exceeds runtime limit: {package_name}"
+                )
+            archives.append((package_name, path))
+    return archives
+
+
+def _frontend_state(item: dict[str, object]) -> int:
+    for name in item["path"]:
+        state_id = FRONTEND_STATE_IDS.get(name)
+        if state_id is not None:
+            return state_id
+    return 0
+
+
 def _texture_dimensions(width: int, height: int) -> tuple[int, int]:
     def nearest_power_of_two(value: int) -> int:
         value = min(1024, max(8, value))
@@ -96,6 +173,18 @@ def _texture_dimensions(width: int, height: int) -> tuple[int, int]:
         return lower if value - lower <= upper - value else upper
 
     return nearest_power_of_two(width), nearest_power_of_two(height)
+
+
+def _texture_mipmap_levels(width: int, height: int) -> int:
+    return max(0, min(width, height).bit_length() - 4)
+
+
+def _texture_vram_bytes(width: int, height: int) -> int:
+    max_level = _texture_mipmap_levels(width, height)
+    return sum(
+        max(8, width >> level) * max(8, height >> level) * 2
+        for level in range(max_level + 1)
+    )
 
 
 def _texture_encoding(rgba: bytes) -> tuple[str, int]:
@@ -150,10 +239,12 @@ def _convert_textures(
             )
         resized_rgba = image.tobytes()
         encoding, encoding_id = _texture_encoding(resized_rgba)
-        digest = hashlib.sha256(
-            struct.pack("<HHB", target_width, target_height, encoding_id)
-            + resized_rgba
-        ).hexdigest()[:24]
+        digest = _texture_asset_digest(
+            target_width,
+            target_height,
+            encoding_id,
+            resized_rgba,
+        )
         asset_path = f"{digest}.t3x"
         if digest not in deduplicated:
             png_path = work / f"{digest}.png"
@@ -161,7 +252,7 @@ def _convert_textures(
             output_path = tex_dir / asset_path
             image.save(png_path, format="PNG")
             recipe_path.write_text(
-                f"-f {encoding} -z auto\n{png_path.name}\n",
+                f"-f {encoding} -z auto -m lanczos\n{png_path.name}\n",
                 encoding="utf-8",
                 newline="\n",
             )
@@ -189,7 +280,7 @@ def _convert_textures(
                 target_height,
                 encoding_id,
             )
-            total_vram += target_width * target_height * 2
+            total_vram += _texture_vram_bytes(target_width, target_height)
         else:
             asset_path, target_width, target_height, encoding_id = deduplicated[digest]
 
@@ -223,8 +314,11 @@ def _quantize_unsigned(value: float, origin: float, scale: float) -> int:
     return max(0, min(65535, round((value - origin) / scale)))
 
 
-def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
-    vertices = mesh["vertices"]
+def _mesh_binary(
+    mesh: dict[str, object],
+    light_color_map: bytes | None = None,
+) -> tuple[bytes, dict[str, object]]:
+    vertices = [_runtime_position(vertex) for vertex in mesh["vertices"]]
     triangles = mesh["triangles"]
     quads = mesh["quads"]
     faces = mesh["ftx_faces"]
@@ -261,6 +355,7 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
                 tuple[int, ...],
                 tuple[tuple[float, float], ...],
                 tuple[tuple[float, float], ...],
+                tuple[tuple[int, int, int, int], ...],
             ]
         ],
     ] = {}
@@ -268,6 +363,7 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
     light_uv_cursor = 0
     face_index = 0
     sanitized_uv_values = 0
+    light_corner_order = (0, 1, 3, 2)
     for indices, shape in ((triangles, 3), (quads, 4)):
         for start in range(0, len(indices), shape):
             face = faces[face_index] if faces else (0, 0, 0, 0, 0, 0)
@@ -283,31 +379,59 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
                 values: list[float],
                 cursor: int,
                 enabled: bool,
+                corner_order: tuple[int, ...],
             ) -> tuple[tuple[tuple[float, float], ...], int]:
                 nonlocal sanitized_uv_values
                 if not enabled:
                     return ((0.0, 0.0),) * shape, cursor
-                if cursor + shape * 2 > len(values):
+                if cursor + 8 > len(values):
                     raise FormatError("Mesh UV buffer is shorter than its face flags")
-                face_uvs = []
-                for corner in range(shape):
-                    u = values[cursor + corner * 2]
-                    v = values[cursor + corner * 2 + 1]
+                face_uvs = [None] * shape
+                for corner, source_corner in enumerate(corner_order[:shape]):
+                    u = values[cursor + source_corner * 2]
+                    v = values[cursor + source_corner * 2 + 1]
                     if not math.isfinite(u) or abs(u) > 1024.0:
                         u = 0.0
                         sanitized_uv_values += 1
                     if not math.isfinite(v) or abs(v) > 1024.0:
                         v = 0.0
                         sanitized_uv_values += 1
-                    face_uvs.append((u, v))
+                    face_uvs[corner] = (u, v)
                 return tuple(face_uvs), cursor + 8
 
-            face_uvs, uv_cursor = read_uvs(uv_data, uv_cursor, textured)
+            face_uvs, uv_cursor = read_uvs(
+                uv_data, uv_cursor, textured, tuple(range(shape))
+            )
             face_light_uvs, light_uv_cursor = read_uvs(
                 light_uv_data,
                 light_uv_cursor,
                 lighted,
+                light_corner_order,
             )
+            face_colors = [(255, 255, 255, 255)] * shape
+            if (
+                lighted
+                and face[3] == 0xFFFF
+                and light_color_map is not None
+            ):
+                color_map_index = face[5] - 1
+                color_map_offset = color_map_index * 16
+                if (
+                    color_map_index < 0
+                    or color_map_offset + 16 > len(light_color_map)
+                ):
+                    raise FormatError(
+                        f"Mesh light color index {face[5]} is out of range"
+                    )
+                face_colors = [
+                    tuple(
+                        light_color_map[
+                            color_map_offset + source_corner * 4 :
+                            color_map_offset + source_corner * 4 + 4
+                        ]
+                    )
+                    for source_corner in light_corner_order[:shape]
+                ]
             vertex_indices = tuple(indices[start : start + shape])
             if len(vertex_indices) != shape:
                 raise FormatError("Mesh contains an incomplete face")
@@ -317,18 +441,18 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
             grouped_faces.setdefault(
                 (texture_id, light_texture_id, face[0]),
                 [],
-            ).append((vertex_indices, face_uvs, face_light_uvs))
+            ).append((vertex_indices, face_uvs, face_light_uvs, tuple(face_colors)))
 
     all_uvs = [
         uv
         for grouped in grouped_faces.values()
-        for _, face_uvs, _ in grouped
+        for _, face_uvs, _, _ in grouped
         for uv in face_uvs
     ]
     all_light_uvs = [
         uv
         for grouped in grouped_faces.values()
-        for _, _, face_uvs in grouped
+        for _, _, face_uvs, _ in grouped
         for uv in face_uvs
     ]
     if not all_uvs:
@@ -389,22 +513,24 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
                 )
             )
 
-        for source_indices, face_uvs, face_light_uvs in grouped:
+        for source_indices, face_uvs, face_light_uvs, face_colors in grouped:
             face_corners = [
-                (encoded_index >> 1, uv, light_uv)
-                for encoded_index, uv, light_uv in zip(
+                (encoded_index >> 1, uv, light_uv, color)
+                for encoded_index, uv, light_uv, color in zip(
                     source_indices,
                     face_uvs,
                     face_light_uvs,
+                    face_colors,
                 )
             ]
             missing = sum(
                 1
-                for vertex_index, uv, light_uv in face_corners
+                for vertex_index, uv, light_uv, color in face_corners
                 if (
                     vertex_index,
                     *_quantized_uv(uv, uv_origin, uv_scale),
                     *_quantized_uv(light_uv, light_uv_origin, light_uv_scale),
+                    *color,
                 )
                 not in vertex_lookup
             )
@@ -413,14 +539,14 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
                 vertex_lookup, batch_vertices, batch_indices = start_batch()
 
             local_indices = []
-            for vertex_index, uv, light_uv in face_corners:
+            for vertex_index, uv, light_uv, color in face_corners:
                 uv_index = _quantized_uv(uv, uv_origin, uv_scale)
                 light_uv_index = _quantized_uv(
                     light_uv,
                     light_uv_origin,
                     light_uv_scale,
                 )
-                key = (vertex_index, *uv_index, *light_uv_index)
+                key = (vertex_index, *uv_index, *light_uv_index, *color)
                 local_index = vertex_lookup.get(key)
                 if local_index is None:
                     point = vertices[vertex_index]
@@ -438,10 +564,7 @@ def _mesh_binary(mesh: dict[str, object]) -> tuple[bytes, dict[str, object]]:
                             ),
                             *uv_index,
                             *light_uv_index,
-                            255,
-                            255,
-                            255,
-                            255,
+                            *color,
                         )
                     )
                 local_indices.append(local_index)
@@ -533,6 +656,7 @@ def _write_scene(
     scene: dict[str, object],
     model_ids: dict[tuple[int, ...], int],
     model_info: list[dict[str, object]],
+    frontend: bool = False,
 ) -> dict[str, int]:
     objects = scene["objects"]
     cell_objects: dict[tuple[int, int], list[int]] = {}
@@ -551,7 +675,7 @@ def _write_scene(
                 model_id = model_ids[mesh_key]
                 mesh_metadata = model_info[model_id]
 
-        matrix = item["matrix"]
+        matrix = _runtime_matrix(item["matrix"])
         bounds = _world_bounds(matrix, mesh_metadata)
         cell_x = math.floor(((bounds[0] + bounds[3]) / 2) / CELL_SIZE)
         cell_z = math.floor(((bounds[2] + bounds[5]) / 2) / CELL_SIZE)
@@ -581,6 +705,8 @@ def _write_scene(
         is_clip = bool(item["path"] and item["path"][0] == "PCLP")
         clip_object_count += int(is_clip)
         scene_flags = int(is_clip)
+        if frontend:
+            scene_flags |= _frontend_state(item) << 1
         object_rows.append(
             {
                 "id": object_id,
@@ -928,9 +1054,9 @@ def _mission_texture_sources(
     for kind, texture_id in sorted(references):
         source = source_packs[kind].get(texture_id)
         source_kind = kind
-        if source is None and kind == 1:
-            source = source_packs[2].get(texture_id)
-            source_kind = 2
+        if source is None:
+            source_kind = 2 if kind == 1 else 1
+            source = source_packs[source_kind].get(texture_id)
         if source is None:
             unresolved.append(
                 {
@@ -943,6 +1069,22 @@ def _mission_texture_sources(
     return textures, unresolved
 
 
+def _light_color_map(scene: dict[str, object]) -> bytes | None:
+    light_textures = scene["light_textures"]
+    first_texture = next(iter(light_textures.values()), None)
+    if (
+        first_texture is None
+        or first_texture["format"] != "RGBA"
+        or int(first_texture["width"]) != 2
+    ):
+        return None
+
+    color_map = texture_rgba(first_texture)
+    if not color_map or len(color_map) % 16:
+        raise FormatError("Light color table has an invalid RGBA size")
+    return color_map
+
+
 def convert_package(
     game_root: Path,
     output: Path,
@@ -950,6 +1092,7 @@ def convert_package(
     tex3ds: Path | None = None,
     progress: object | None = None,
     cancelled: object | None = None,
+    include_frontend: bool = True,
 ) -> dict[str, object]:
     game_root = game_root.resolve()
     output = output.resolve()
@@ -974,25 +1117,40 @@ def convert_package(
     package_vram_bytes = 0
     package_triangle_count = 0
     package_batch_count = 0
+    source_archives = [
+        (mission, _mission_archive(game_root, mission), False)
+        for mission in missions
+    ]
+    if include_frontend:
+        source_archives.extend(
+            (name, archive_path, True)
+            for name, archive_path in _frontend_archives(game_root)
+        )
 
     with tempfile.TemporaryDirectory(prefix="c47conv-", dir=output) as temporary:
         work = Path(temporary)
-        for mission_index, mission_name in enumerate(missions):
+        for mission_index, (mission_name, archive_path, frontend) in enumerate(
+            source_archives
+        ):
             if cancelled and callable(cancelled) and cancelled():
                 raise ConversionCancelled()
             if progress and callable(progress):
                 progress(
-                    mission_index / len(missions),
-                    f"Conversion de {mission_name} ({mission_index + 1}/{len(missions)})",
+                    mission_index / len(source_archives),
+                    f"Conversion de {mission_name} "
+                    f"({mission_index + 1}/{len(source_archives)})",
                 )
-            archive_path = _mission_archive(game_root, mission_name)
-            mission_name = archive_path.stem
-            scene = read_scene(archive_path, game_root)
+            scene = read_scene(
+                archive_path,
+                game_root,
+                include_animation_pack=not frontend,
+            )
             mesh_dir = output / "mesh" / mission_name
             mesh_dir.mkdir(parents=True, exist_ok=True)
 
             model_ids: dict[tuple[int, ...], int] = {}
             model_info: list[dict[str, object]] = []
+            light_color_map = _light_color_map(scene)
             for mesh in scene["meshes"]:
                 if not mesh["vertices"] or (
                     not mesh["triangles"] and not mesh["quads"]
@@ -1003,7 +1161,7 @@ def convert_package(
                     continue
                 model_id = len(model_ids)
                 model_ids[model_key] = model_id
-                model_data, info = _mesh_binary(mesh)
+                model_data, info = _mesh_binary(mesh, light_color_map)
                 model_path = mesh_dir / f"{model_id:05d}.c47m"
                 model_path.write_bytes(model_data)
                 model_info.append(info)
@@ -1025,7 +1183,13 @@ def convert_package(
             package_vram_bytes += vram_bytes
 
             scene_path = output / "scene" / f"{mission_name}.c47s"
-            scene_info = _write_scene(scene_path, scene, model_ids, model_info)
+            scene_info = _write_scene(
+                scene_path,
+                scene,
+                model_ids,
+                model_info,
+                frontend=mission_name.startswith("Frontend_"),
+            )
             collision_path = output / "scene" / f"{mission_name}.c47c"
             collision_size = _write_collision(
                 collision_path,
@@ -1134,6 +1298,7 @@ def convert_package(
     }
     report = {
         "format_version": VERSION,
+        "coordinate_system": "source X/Y/Z preserved (Y-up)",
         "game_root": str(game_root),
         "output": str(output),
         "tool_tex3ds": str(tool),
@@ -1547,6 +1712,11 @@ def main() -> int:
         help="convert all primary C<number>_<number> missions",
     )
     parser.add_argument("--tex3ds", type=Path, help="path to tex3ds executable")
+    parser.add_argument(
+        "--no-frontend",
+        action="store_true",
+        help="skip the original menus and cutscene scene assets",
+    )
     arguments = parser.parse_args()
     try:
         game_root = arguments.game_root.resolve()
@@ -1561,6 +1731,7 @@ def main() -> int:
             arguments.output,
             missions,
             arguments.tex3ds.resolve() if arguments.tex3ds else None,
+            include_frontend=not arguments.no_frontend,
         )
         for mission in report["missions"]:
             print(

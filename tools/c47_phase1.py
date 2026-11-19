@@ -944,6 +944,137 @@ def _transform(point: tuple[float, float, float], matrix: tuple) -> tuple[float,
     )
 
 
+def _skin_mesh(mesh: dict[str, object], extension: Chunk) -> dict[str, object] | None:
+    lche = extension.child("LCHE")
+    if lche is None:
+        return None
+
+    hmtx = extension.child("HMTX")
+    hpre = extension.child("HPRE")
+    hpts = extension.child("HPTS")
+    hpvd = extension.child("HPVD")
+    vrmp = extension.child("VRMP")
+    if any(chunk is None for chunk in (hmtx, hpre, hpts, hpvd, vrmp)):
+        raise FormatError("Skinned mesh extension is missing a required bone chunk")
+
+    bone_count = BinaryReader(lche.main_data, "SPK bone header").u32(0)
+    if bone_count == 0 or len(hmtx.multi_data) != bone_count:
+        raise FormatError("Skinned mesh has an invalid bone count")
+
+    vertices = [tuple(vertex) for vertex in mesh["vertices"]]
+    vertex_count = len(vertices)
+    range_reader = BinaryReader(hpts.main_data, "SPK bone vertex ranges")
+    range_reader.require(0, bone_count * 2)
+    vertex_ranges = struct.unpack_from(f"<{bone_count}H", hpts.main_data)
+    if (
+        any(start > end for start, end in zip((0, *vertex_ranges[:-1]), vertex_ranges))
+        or vertex_ranges[-1] > vertex_count
+    ):
+        raise FormatError("Skinned mesh has invalid bone vertex ranges")
+
+    bone_data = hpre.main_data or (hpre.multi_data[0] if hpre.multi_data else b"")
+    bone_reader = BinaryReader(bone_data, "SPK bone hierarchy")
+    bone_reader.require(0, bone_count * 0x4C)
+    bone_matrices = []
+    parents = []
+    for bone_index in range(bone_count):
+        bone_offset = bone_index * 0x4C
+        parent = struct.unpack_from("<H", bone_data, bone_offset)[0]
+        if parent != 0xFFFF and parent >= bone_count:
+            raise FormatError(f"Skinned mesh bone {bone_index} has an invalid parent")
+        parents.append(parent)
+
+        matrix_data = hmtx.multi_data[bone_index]
+        if len(matrix_data) < 12 * 8:
+            raise FormatError(f"Skinned mesh bone {bone_index} has a truncated matrix")
+        values = struct.unpack_from("<12d", matrix_data)
+        if not all(math.isfinite(value) for value in values):
+            raise FormatError(f"Skinned mesh bone {bone_index} has a non-finite matrix")
+        matrix = [
+            [float(row == column) for column in range(4)]
+            for row in range(4)
+        ]
+        cursor = 0
+        for row in range(3, -1, -1):
+            matrix[row][:3] = values[cursor : cursor + 3]
+            cursor += 3
+        bone_matrices.append(tuple(tuple(row) for row in matrix))
+
+    identity = tuple(
+        tuple(float(row == column) for column in range(4))
+        for row in range(4)
+    )
+    global_matrices = []
+    for bone_index in range(bone_count):
+        matrix = identity
+        current = bone_index
+        visited = set()
+        while current != 0xFFFF:
+            if current in visited:
+                raise FormatError("Skinned mesh bone hierarchy contains a cycle")
+            visited.add(current)
+            matrix = _matrix_multiply(matrix, bone_matrices[current])
+            current = parents[current]
+        global_matrices.append(matrix)
+
+    work_vertices = list(vertices)
+    range_start = 0
+    for bone_index, range_end in enumerate(vertex_ranges):
+        matrix = global_matrices[bone_index]
+        for vertex_index in range(range_start, range_end):
+            work_vertices[vertex_index] = _transform(
+                work_vertices[vertex_index], matrix
+            )
+        range_start = range_end
+
+    weights = BinaryReader(hpvd.main_data, "SPK vertex skin weights")
+    cursor = 0
+    ended = False
+    while cursor < len(hpvd.main_data) and not ended:
+        weights.require(cursor, 8)
+        target, weight = struct.unpack_from("<If", hpvd.main_data, cursor)
+        cursor += 8
+        if target >= vertex_count or not math.isfinite(weight):
+            raise FormatError("Skinned mesh has an invalid vertex weight")
+        work_vertices[target] = tuple(value * weight for value in work_vertices[target])
+        while True:
+            weights.require(cursor, 8)
+            encoded_index, weight = struct.unpack_from("<If", hpvd.main_data, cursor)
+            cursor += 8
+            source_index = encoded_index & 0x3FFFFFFF
+            if source_index >= vertex_count or not math.isfinite(weight):
+                raise FormatError("Skinned mesh has an invalid weighted vertex")
+            work_vertices[target] = tuple(
+                destination + source * weight
+                for destination, source in zip(
+                    work_vertices[target], work_vertices[source_index]
+                )
+            )
+            if encoded_index & 0x80000000:
+                ended = bool(encoded_index & 0x40000000)
+                break
+    if cursor != len(hpvd.main_data) or not ended:
+        raise FormatError("Skinned mesh weight data is incomplete")
+
+    remaps = BinaryReader(vrmp.main_data, "SPK vertex remaps")
+    remap_count = remaps.u32(0)
+    remaps.require(4, remap_count * 8)
+    if 4 + remap_count * 8 != len(vrmp.main_data):
+        raise FormatError("Skinned mesh remap data has trailing bytes")
+    for remap_index in range(remap_count):
+        first, second = struct.unpack_from("<II", vrmp.main_data, 4 + remap_index * 8)
+        if (
+            first % 3
+            or second % 3
+            or first // 3 >= vertex_count
+            or second // 3 >= vertex_count
+        ):
+            raise FormatError("Skinned mesh has an invalid vertex remap")
+        work_vertices[first // 3] = work_vertices[second // 3]
+
+    return {**mesh, "vertices": work_vertices, "skinning_applied": True}
+
+
 def _decode_mesh(record: tuple[int, ...], spk: dict[str, Chunk]) -> dict[str, object]:
     vertices = _read_float_array(spk["PVER"].main_data, record[6], record[10] * 3, "SPK vertices")
     face_data = spk["PFAC"].main_data
@@ -1021,14 +1152,22 @@ def _decode_mesh(record: tuple[int, ...], spk: dict[str, Chunk]) -> dict[str, ob
     }
 
 
-def read_scene(archive_path: Path, game_root: Path) -> dict[str, object]:
+def read_scene(
+    archive_path: Path,
+    game_root: Path,
+    include_animation_pack: bool = True,
+) -> dict[str, object]:
     with zipfile.ZipFile(archive_path) as archive:
         spk_chunk = parse_chunk(archive.read("Pack.SPK"))
         pal_pack = read_pack(archive, "PAL", game_root)
         dxt_pack = read_pack(archive, "DXT", game_root)
         lgt_pack = read_pack(archive, "LGT", game_root)
         wav_pack = read_pack(archive, "WAV", game_root)
-        anm_pack = read_pack(archive, "ANM", game_root)
+        anm_pack = (
+            read_pack(archive, "ANM", game_root)
+            if include_animation_pack
+            else None
+        )
         dxt_formats: dict[str, int] = {}
         dxt_resolution_mismatches = 0
         if pal_pack is not None and dxt_pack is not None:
@@ -1091,6 +1230,10 @@ def read_scene(archive_path: Path, game_root: Path) -> dict[str, object]:
         )
         objects: list[dict[str, object]] = []
         mesh_cache: dict[tuple[int, ...], dict[str, object]] = {}
+        decoded_mesh_cache: dict[tuple[int, ...], dict[str, object]] = {}
+        skinned_mesh_cache: dict[
+            tuple[tuple[int, ...], int], dict[str, object] | None
+        ] = {}
         pathfinders: list[dict[str, object]] = []
         pathfinder_blobs: list[tuple[str, bytes]] = []
         records_reader = BinaryReader(spk["PHEA"].main_data, "SPK object records")
@@ -1122,10 +1265,31 @@ def read_scene(archive_path: Path, game_root: Path) -> dict[str, object]:
             if flags & 0x0020:
                 records_reader.require(record_offset, 60)
                 key = tuple(record[index] for index in (6, 7, 8, 9, 10, 11, 12, 14))
-                mesh = mesh_cache.get(key)
-                if mesh is None:
-                    mesh = _decode_mesh(record, spk)
-                    mesh_cache[key] = mesh
+                extension_offset = record[1]
+                if key not in decoded_mesh_cache:
+                    decoded_mesh_cache[key] = _decode_mesh(record, spk)
+                base_mesh = decoded_mesh_cache[key]
+                if extension_offset:
+                    skin_cache_key = (key, extension_offset)
+                    if skin_cache_key not in skinned_mesh_cache:
+                        extension = parse_chunk(
+                            spk["PEXC"].main_data,
+                            extension_offset - 1,
+                        )
+                        skinned_mesh = _skin_mesh(
+                            base_mesh, extension
+                        )
+                        if skinned_mesh is not None:
+                            skinned_mesh["key"] = (*key, extension_offset)
+                        skinned_mesh_cache[skin_cache_key] = skinned_mesh
+                    skinned_mesh = skinned_mesh_cache[skin_cache_key]
+                    if skinned_mesh is not None:
+                        skinned_key = (*key, extension_offset)
+                        mesh = mesh_cache.setdefault(skinned_key, skinned_mesh)
+                    else:
+                        mesh = mesh_cache.setdefault(key, base_mesh)
+                else:
+                    mesh = mesh_cache.setdefault(key, base_mesh)
             objects.append(
                 {
                     "name": name,

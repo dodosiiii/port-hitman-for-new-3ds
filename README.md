@@ -21,8 +21,11 @@ Le projet est actuellement un **moteur d'exploration 3D de scènes** (visualiseu
 * ✅ **Barre de chargement** au lancement de chaque niveau avec pré-chargement complet de la carte en mémoire.
 * ✅ **Caméra Libre** fluide pour survoler et inspecter l'intégralité des décors du jeu sans contrainte.
 * ✅ Mode caméra 3ᵉ personne avec déplacement de l'Agent 47, collisions et détection du sol.
+* ✅ Conversion des maillages de personnages en pose statique via leurs données de squelette.
 * ✅ Gestion intelligente du cache de textures LRU (élimination des clignotements).
-* ⏳ *En cours de développement* : moteur d'animations squelettiques (.ANM / .MOR), ragdoll physique, IA des PNJ, logique de jeu et lecture audio PCM.
+* ✅ Aperçu des scènes du menu d'origine, pages d'options et crédits ; exploration des missions et aperçus statiques des scènes de cinématiques.
+* ⏳ *En cours de développement* : lecture des animations (.ANM / .MOR), lecture des cinématiques, ragdoll physique, IA des PNJ, logique de jeu et lecture audio PCM. Le bouton de lancement du jeu est volontairement désactivé.
+* ⚠️ Plusieurs textes et contrôles du menu sont des objets d'interface spéciaux, pas des maillages ; leur rendu fidèle n'est pas encore pris en charge.
 
 ---
 
@@ -50,7 +53,9 @@ python c47tool.py
    * Cliquez sur **« Parcourir… »** à côté de *Dossier du jeu* et sélectionnez votre dossier d'installation (*Hitman Codename 47*).
    * Choisissez un dossier de sortie (par exemple `convertion`).
    * Cliquez sur **« ▶ Lancer la conversion »**.
-   * Les 13 missions, modèles 3D et textures sont convertis au format optimisé 3DS.
+   * Les 13 missions, modèles 3D et textures sont convertis au format optimisé 3DS. Les scènes de menu et les archives de cinématiques contenant `Pack.SPK` sont également incluses.
+   * Les maillages skinnés sont convertis dans leur pose statique ; les animations ne sont pas encore jouées.
+   * Les UV et couleurs de lightmaps sont converties selon les conventions de la scène. Après une mise à jour du convertisseur, refaites la conversion puis l'empaquetage : les anciens fichiers ne sont pas corrigés automatiquement.
 
 2. **Onglet 2 · Empaqueter** :
    * Cliquez sur **« ▶ Créer data.c47p »**.
@@ -62,12 +67,14 @@ python c47tool.py
 ### Méthode 2 : En ligne de commande
 
 ```bash
-# 1. Conversion des données
+# 1. Conversion des données (missions, menus et scènes de cinématiques)
 python tools/c47conv.py "C:\chemin\vers\Hitman Codename 47" build/phase2 --all
 
 # 2. Création de l'archive pour la 3DS
 python tools/c47pack.py build/phase2 data.c47p
 ```
+
+L'option `--no-frontend` permet d'ignorer volontairement les scènes de menu et de cinématiques.
 
 ---
 
@@ -93,10 +100,13 @@ Lancez ensuite **Hitman 47** depuis le **Homebrew Launcher**.
 ### Menu principal
 | Bouton | Action |
 |---|---|
-| **Croix Haut / Bas** | Sélectionner une mission |
-| **Croix Gauche / Droite** | Sauter de 10 missions |
-| **A** | Lancer la mission sélectionnée |
+| **Croix Haut / Bas** | Parcourir le menu ou les listes |
+| **Croix Gauche / Droite** | Parcourir rapidement une liste |
+| **A** | Ouvrir une page, afficher une cinématique ou explorer une mission |
+| **B** | Revenir au menu précédent |
 | **START** | Quitter l'application |
+
+Le menu d'accueil conserve les maillages visuels d'origine lorsqu'ils sont disponibles. La sélection et les indications restent affichées sur l'écran inférieur ; certains sous-menus peuvent donc apparaître incomplets. Les cinématiques sont pour l'instant des aperçus de scène sans animation ni son.
 
 ### Écran de chargement
 Au lancement de la mission, l'écran du bas affiche une **barre de chargement en temps réel** (`[####----] XX%`) pendant que l'ensemble des modèles de la carte sont pré-chargés en VRAM pour garantir un affichage fluide sans saccades.
@@ -125,6 +135,7 @@ Ce mode permet de visiter librement l'ensemble des décors et pièces de chaque 
 |---|---|
 | **Circle Pad** | Déplacer l'Agent 47 (avec gestion de collision et hauteur du sol) |
 | **B (maintenu)** | Courir |
+| **X** | Sauter (depuis le sol) |
 | **C-Stick** ou **Croix directionnelle** | Faire pivoter la caméra en orbite autour de 47 |
 | **SELECT** | Revenir en Caméra Libre |
 | **START** | Quitter vers le menu |

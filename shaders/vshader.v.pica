@@ -2,11 +2,13 @@
 
 .out outpos position
 .out outtc0 texcoord0
+.out outtc1 texcoord1
 .out outclr color
 
 .alias inpos v0
 .alias intex v1
 .alias inclr v2
+.alias inlight v3
 
 .constf ones(1.0, 1.0, 1.0, 1.0)
 
@@ -25,6 +27,7 @@
 	dp4 outpos.w, projection[3], r1
 
 	mov outtc0, intex
+	mov outtc1, inlight
 	min outclr, ones, inclr
 	end
 .end
