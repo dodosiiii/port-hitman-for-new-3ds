@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.c47_phase1 import (
@@ -41,7 +42,9 @@ from tools.c47conv import (
     _texture_encoding,
     _texture_mipmap_levels,
     _texture_vram_bytes,
+    _pad_texture_aspect,
 )
+from tools.c47_anm import parse_animation_metadata
 
 
 def pack_chunk(tag, data=b""):
@@ -431,7 +434,58 @@ class ChunkReaderTests(unittest.TestCase):
         )
 
 
+class AnimationMetadataTests(unittest.TestCase):
+    def test_reads_c47_animation_metadata_records(self):
+        root = Chunk(
+            int.from_bytes(b"ANM", "big"),
+            0,
+            children=[
+                Chunk(
+                    int.from_bytes(b"\n", "big"),
+                    0,
+                    main_data=b"Skeleton 01\0".ljust(52, b"\0"),
+                    children=[
+                        Chunk(
+                            int.from_bytes(b"\t", "big"),
+                            0,
+                            main_data=(
+                                b"Walk\0".ljust(16, b"\0")
+                                + struct.pack("<I", 221)
+                                + struct.pack("<I", 123)
+                                + struct.pack("<I", 209)
+                                + struct.pack("<I", 1)
+                                + b"Walk.max\0".ljust(16, b"\0")
+                                + struct.pack("<II", 456, 209)
+                                + bytes(24)
+                                + struct.pack("<fff", 1.0, 2.0, 3.0)
+                                + bytes(4)
+                                + struct.pack("<II", 0, 240)
+                                + struct.pack("<II", 29, 25)
+                                + bytes(20)
+                                + bytes(20)
+                            ),
+                        )
+                    ],
+                )
+            ],
+        )
+
+        records = parse_animation_metadata(root)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].name, "Walk")
+        self.assertEqual(records[0].frame_start, 0)
+        self.assertEqual(records[0].frame_end, 240)
+        self.assertEqual(records[0].link_count, 29)
+        self.assertEqual(records[0].fps, 25)
+
+
 class New3dsConverterTests(unittest.TestCase):
+    def test_texture_aspect_padding_preserves_image(self):
+        image = Image.new("RGBA", (100, 60), (255, 0, 0, 255))
+        canvas = _pad_texture_aspect(image, 128, 64)
+        self.assertEqual(canvas.size, (128, 64))
+        self.assertEqual(canvas.getpixel((64, 32)), (255, 0, 0, 255))
+
     def test_texture_limits_and_selects_compact_alpha_format(self):
         self.assertEqual(_texture_dimensions(2, 9952), (8, 1024))
         self.assertEqual(_texture_dimensions(100, 60), (128, 64))

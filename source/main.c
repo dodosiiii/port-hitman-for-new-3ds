@@ -56,9 +56,16 @@
 
 /* Physique du joueur (unites = 1/100 m) */
 #define STEP_UP 70.0f
+#define PLAYER_MOVE_SUBSTEP 25.0f
 #define GRAVITY 2500.0f
 #define PLAYER_GROUND_CLEARANCE 3.0f
 #define PLAYER_JUMP_SPEED 900.0f
+
+#define ANIMATION_IDLE 0
+#define ANIMATION_WALK 1
+#define ANIMATION_RUN 2
+#define ANIMATION_JUMP 3
+#define ANIMATION_ATTACK 4
 
 /*
  * Mettre a 1 si les textures apparaissent a l'envers (haut/bas inverse).
@@ -73,8 +80,7 @@ static float sanitize_uv(float v)
 {
 	if (!isfinite(v))
 		return 0.0f;
-	if (v > 64.0f || v < -64.0f)
-		v = fmodf(v, 1.0f);
+	v = v - floorf(v);
 	return v;
 }
 
@@ -105,6 +111,15 @@ typedef struct
 	int texture_slot;
 	int light_texture_slot;
 } DrawBatch;
+
+enum
+{
+	INTERACTION_NONE = 0,
+	INTERACTION_DOOR,
+	INTERACTION_ELEVATOR,
+	INTERACTION_PICKUP,
+	INTERACTION_WEAPON
+};
 
 /* state : 0 = libre, 1 = chargee, 2 = echec permanent (cache negatif),
  * 3 = echec d'import a reessayer (memoire fragmentee, lecture SD...) */
@@ -149,7 +164,20 @@ typedef struct
 	uint8_t collision_disabled;
 	uint8_t is_ladder;
 	uint8_t is_hidden;
+	uint8_t is_character;
+	uint8_t is_guard;
+	uint8_t is_target;
+	uint8_t is_alive;
+	uint8_t is_alerted;
+	uint8_t interaction_type;
+	uint8_t interaction_open;
+	uint8_t interaction_variant;
+	float interaction_target_y;
 	float position[3];
+	float patrol_origin[3];
+	float patrol_phase;
+	float alert_timer;
+	float search_angle;
 	C3D_Mtx world_matrix;
 	float bounds[6];
 	float center[3];
@@ -209,6 +237,9 @@ typedef struct
 	float ladder_bottom_y;
 	float ground_ny;
 	int on_steep_slope;
+	int animation_state;
+	float animation_time;
+	float attack_timer;
 } Player;
 
 static Player s_player;
@@ -220,6 +251,9 @@ static float s_cam_target_y = 0.0f;
 static C3D_FogLut s_fog_lut;
 static int s_fog_enabled = 1;
 static float s_view_dist = DEFAULT_VIEW_DIST;
+static float s_cutscene_time = 0.0f;
+static float s_cutscene_center[3] = {0.0f, 0.0f, 0.0f};
+static float s_cutscene_distance = 0.0f;
 
 /* Missions */
 static char s_mission_name[48] = DEFAULT_MISSION;
@@ -257,6 +291,278 @@ static uint32_t s_scene_object_count = 0;
 static VisibleObject s_visible_objects[MAX_SCENE_OBJECTS];
 static Camera s_camera;
 static uint32_t s_mission_index = 0;
+static int s_target_scene_object = -1;
+static int s_exit_trigger_valid = 0;
+static float s_exit_trigger_bounds[6];
+static int s_mission_target_alive = 1;
+static int s_mission_complete = 0;
+static int s_mission_failed = 0;
+static float s_player_health = 100.0f;
+static char s_mission_message[160] = "";
+static uint8_t s_mission_success[MAX_MISSIONS];
+static int s_inventory_open = 0;
+static int s_map_open = 0;
+static uint8_t s_door_states[MAX_SCENE_OBJECTS];
+static uint8_t *s_script_data = NULL;
+static size_t s_script_size = 0;
+static int s_script_event_dialogue = 0;
+static int s_script_event_objective = 0;
+static int s_script_event_alarm = 0;
+static int s_script_alarm_triggered = 0;
+static int s_ndsp_initialized = 0;
+static int s_audio_playing = 0;
+static ndspWaveBuf s_audio_wavebuf;
+static int16_t *s_audio_pcm = NULL;
+
+static void save_game_state(void)
+{
+	const char *save_path = "sdmc:/3ds/hitman47/save.bin";
+	const char *temp_path = "sdmc:/3ds/hitman47/save.bin.tmp";
+	FILE *file = fopen(temp_path, "wb");
+	uint8_t header[16];
+	uint32_t saved_object_count = s_scene_object_count < MAX_SCENE_OBJECTS
+		? s_scene_object_count : MAX_SCENE_OBJECTS;
+
+	if (!file)
+		return;
+	memset(header, 0, sizeof(header));
+	memcpy(header, "C47S", 4);
+	header[4] = 1;
+	header[5] = (uint8_t)s_mission_count;
+	header[6] = (uint8_t)s_fog_enabled;
+	memcpy(header + 8, &(uint32_t){(uint32_t)s_view_dist}, sizeof(uint32_t));
+	header[12] = (uint8_t)(saved_object_count & 0xffu);
+	header[13] = (uint8_t)((saved_object_count >> 8) & 0xffu);
+	header[14] = (uint8_t)((saved_object_count >> 16) & 0xffu);
+	header[15] = (uint8_t)((saved_object_count >> 24) & 0xffu);
+	fwrite(header, 1, sizeof(header), file);
+	fwrite(s_mission_success, 1, s_mission_count, file);
+	fwrite(s_door_states, 1, saved_object_count, file);
+	if (fclose(file) != 0)
+		return;
+	remove(save_path);
+	rename(temp_path, save_path);
+}
+
+static void load_game_state(void)
+{
+	FILE *file = fopen("sdmc:/3ds/hitman47/save.bin", "rb");
+	uint8_t header[16];
+	uint32_t saved_view_dist;
+	uint32_t saved_mission_count;
+
+	memset(s_mission_success, 0, sizeof(s_mission_success));
+	if (!file)
+		return;
+	if (fread(header, 1, sizeof(header), file) == sizeof(header)
+		&& memcmp(header, "C47S", 4) == 0
+		&& header[4] == 1
+		&& header[5] <= MAX_MISSIONS)
+	{
+		s_fog_enabled = header[6] ? 1 : 0;
+		memcpy(&saved_view_dist, header + 8, sizeof(saved_view_dist));
+		if (saved_view_dist >= (uint32_t)MIN_VIEW_DIST
+			&& saved_view_dist <= (uint32_t)MAX_VIEW_LIMIT)
+			s_view_dist = (float)saved_view_dist;
+		if (header[5] <= s_mission_count)
+		{
+			fread(s_mission_success, 1, header[5], file);
+			saved_mission_count = header[5];
+			if (saved_mission_count > 0
+				&& saved_mission_count <= MAX_MISSIONS)
+			{
+				uint32_t saved_object_count;
+				memcpy(&saved_object_count, header + 12, sizeof(saved_object_count));
+				if (saved_object_count > 0
+					&& saved_object_count <= MAX_SCENE_OBJECTS)
+					fread(s_door_states, 1, saved_object_count, file);
+			}
+		}
+		fog_apply();
+	}
+	fclose(file);
+}
+static int s_inventory_keys = 0;
+static int s_inventory_medkits = 0;
+static int s_weapon_equipped = 0;
+static int s_weapon_ammo = 0;
+
+static int bytes_contains(const uint8_t *data, size_t size, const char *needle)
+{
+	size_t needle_size = strlen(needle);
+	size_t i;
+
+	if (!needle_size || needle_size > size)
+		return 0;
+	for (i = 0; i <= size - needle_size; ++i)
+	{
+		if (memcmp(data + i, needle, needle_size) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static void interpret_mission_scripts(const char *mission_name)
+{
+	char path[160];
+	uint8_t *data = NULL;
+	size_t size = 0;
+	uint32_t record_count, records_offset, strings_offset, strings_size;
+	uint32_t record_index;
+
+	s_script_event_dialogue = 0;
+	s_script_event_objective = 0;
+	s_script_event_alarm = 0;
+	s_script_alarm_triggered = 0;
+	if (s_script_data)
+	{
+		free(s_script_data);
+		s_script_data = NULL;
+		s_script_size = 0;
+	}
+	snprintf(path, sizeof(path), "%s/scene/%s.c47sc", DATA_ROOT, mission_name);
+	if (!read_file(path, &data, &size) || size < 28
+		|| memcmp(data, "C47B", 4) != 0 || read_u16(data + 4) != 1)
+	{
+		free(data);
+		return;
+	}
+
+	record_count = read_u32(data + 8);
+	records_offset = read_u32(data + 12);
+	strings_offset = read_u32(data + 16);
+	strings_size = read_u32(data + 20);
+	if (records_offset != 28
+		|| record_count > (size - records_offset) / 16
+		|| strings_offset > size
+		|| strings_size > size - strings_offset)
+	{
+		free(data);
+		return;
+	}
+
+	s_script_data = data;
+	s_script_size = size;
+	for (record_index = 0; record_index < record_count; ++record_index)
+	{
+		const uint8_t *record = data + records_offset + record_index * 16;
+		uint32_t name_offset = read_u32(record);
+		uint32_t payload_offset = read_u32(record + 4);
+		uint32_t payload_size = read_u32(record + 8);
+		char name[128];
+		uint8_t *payload;
+
+		if (name_offset >= strings_size
+			|| payload_offset > size
+			|| payload_size > size - payload_offset)
+			continue;
+		if (!read_string(data + strings_offset, strings_size,
+			name_offset, name, sizeof(name)))
+			continue;
+		payload = data + payload_offset;
+		if (payload_size > 0
+			&& (strstr(name, "RedDragon") || strstr(name, "Negotiator")))
+		{
+			if (bytes_contains(payload, payload_size, "Conversation"))
+				s_script_event_dialogue = 1;
+			if (bytes_contains(payload, payload_size, "CreateObjective"))
+				s_script_event_objective = 1;
+			if (bytes_contains(payload, payload_size, "Alarm"))
+				s_script_event_alarm = 1;
+		}
+	}
+
+	if (s_script_event_dialogue)
+	{
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Script interprete : dialogue negociateur actif.");
+	}
+}
+
+static void stop_mission_audio(void)
+{
+	if (s_audio_playing)
+		ndspChnWaveBufClear(0);
+	s_audio_playing = 0;
+	if (s_audio_pcm)
+	{
+		linearFree(s_audio_pcm);
+		s_audio_pcm = NULL;
+	}
+	memset(&s_audio_wavebuf, 0, sizeof(s_audio_wavebuf));
+}
+
+static void load_mission_audio(const char *mission_name)
+{
+	char index_path[160];
+	char pcm_path[160];
+	uint8_t *index_data = NULL;
+	uint8_t *pcm_data = NULL;
+	size_t index_size = 0;
+	size_t pcm_size = 0;
+	uint32_t track_count, record_size, rate, sample_count, pcm_offset, pcm_length;
+
+	stop_mission_audio();
+	if (!s_ndsp_initialized)
+		return;
+	snprintf(index_path, sizeof(index_path), "%s/audio/%s.c47a",
+		DATA_ROOT, mission_name);
+	if (!read_file(index_path, &index_data, &index_size) || index_size < 16
+		|| memcmp(index_data, "C47A", 4) != 0
+		|| read_u16(index_data + 4) != 1)
+	{
+		free(index_data);
+		return;
+	}
+
+	track_count = read_u32(index_data + 8);
+	record_size = read_u32(index_data + 12);
+	if (track_count == 0 || record_size != 20
+		|| index_size != 16u + track_count * record_size)
+	{
+		free(index_data);
+		return;
+	}
+
+	rate = read_u32(index_data + 16);
+	sample_count = read_u32(index_data + 20);
+	pcm_offset = read_u32(index_data + 24);
+	pcm_length = read_u32(index_data + 28);
+	snprintf(pcm_path, sizeof(pcm_path), "%s/audio/%s.pcm",
+		DATA_ROOT, mission_name);
+	if (!read_file(pcm_path, &pcm_data, &pcm_size)
+		|| pcm_offset > pcm_size
+		|| pcm_length > pcm_size - pcm_offset
+		|| sample_count == 0
+		|| pcm_length != sample_count * 2u
+		|| rate < 8000u || rate > 48000u)
+	{
+		free(index_data);
+		free(pcm_data);
+		return;
+	}
+
+	s_audio_pcm = (int16_t *)linearAlloc(pcm_length);
+	if (!s_audio_pcm)
+	{
+		free(index_data);
+		free(pcm_data);
+		return;
+	}
+	memcpy(s_audio_pcm, pcm_data + pcm_offset, pcm_length);
+	memset(&s_audio_wavebuf, 0, sizeof(s_audio_wavebuf));
+	s_audio_wavebuf.data_pcm16 = s_audio_pcm;
+	s_audio_wavebuf.nsamples = sample_count;
+	DSP_FlushDataCache(s_audio_pcm, pcm_length);
+	ndspChnReset(0);
+	ndspChnSetFormat(0, NDSP_FORMAT_MONO_PCM16);
+	ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+	ndspChnSetRate(0, rate);
+	ndspChnWaveBufAdd(0, &s_audio_wavebuf);
+	s_audio_playing = 1;
+	free(index_data);
+	free(pcm_data);
+}
 
 static uint8_t *s_tex_index_data = NULL;
 static size_t s_tex_index_size = 0;
@@ -281,6 +587,7 @@ static int s_package_state;
 
 static void log_message(const char *message);
 static void evict_far_models(int max_unloads);
+static void model_release(Model *model);
 
 static uint16_t read_u16(const uint8_t *data)
 {
@@ -548,7 +855,7 @@ static int read_string(const uint8_t *table, size_t table_size,
 	return 1;
 }
 
-static int find_mission_index(uint32_t *mission_index)
+static int find_mission_index(const char *mission_name, uint32_t *mission_index)
 {
 	char path[128];
 	uint8_t *data = NULL;
@@ -577,7 +884,7 @@ static int find_mission_index(uint32_t *mission_index)
 		const uint8_t *record = data + 20 + index * 36;
 		char name[64];
 		if (read_string(data + strings_offset, strings_size,
-			read_u32(record), name, sizeof(name)) && strcmp(name, s_mission_name) == 0)
+			read_u32(record), name, sizeof(name)) && strcmp(name, mission_name) == 0)
 		{
 			*mission_index = index;
 			found = 1;
@@ -710,7 +1017,8 @@ static int find_texture_asset(uint32_t mission_index, uint32_t texture_id,
 /*
  * Recherche une texture par son nom d'origine (ex: Hitman_Head_01, Hitman_Openjacket)
  */
-static int find_texture_asset_by_name(const char *name_to_find, char *asset_name, size_t asset_name_size)
+static int find_texture_asset_by_name(uint32_t mission_index,
+	const char *name_to_find, char *asset_name, size_t asset_name_size)
 {
 	char path[128];
 	uint32_t count, strings_offset, strings_size, index;
@@ -729,12 +1037,18 @@ static int find_texture_asset_by_name(const char *name_to_find, char *asset_name
 	count = read_u32(s_tex_index_data + 8);
 	strings_offset = read_u32(s_tex_index_data + 12);
 	strings_size = read_u32(s_tex_index_data + 16);
+	if (count > (s_tex_index_size - 20) / 36
+		|| strings_offset != 20 + count * 36
+		|| strings_offset > s_tex_index_size
+		|| strings_size != s_tex_index_size - strings_offset)
+		return 0;
 
 	for (index = 0; index < count; ++index)
 	{
 		const uint8_t *record = s_tex_index_data + 20 + index * 36;
 		char tex_name[64];
-		if (read_string(s_tex_index_data + strings_offset, strings_size,
+		if (read_u32(record) == mission_index
+			&& read_string(s_tex_index_data + strings_offset, strings_size,
 			read_u32(record + 28), tex_name, sizeof(tex_name)))
 		{
 			if (strcmp(tex_name, name_to_find) == 0)
@@ -799,8 +1113,10 @@ static int load_texture(uint32_t mission_index, uint32_t texture_id,
 	if (!find_texture_asset(mission_index, texture_id, texture_kind,
 		asset_name, sizeof(asset_name)))
 	{
-		if (texture_kind != 1 || !find_texture_asset(mission_index,
-			texture_id, 2, asset_name, sizeof(asset_name)))
+		uint32_t fallback_kind =
+			texture_kind == 2 ? 1u : 2u;
+		if (!find_texture_asset(mission_index, texture_id,
+			fallback_kind, asset_name, sizeof(asset_name)))
 		{
 			log_failure("tex %lu (kind %lu): absente de l'index", texture_id, texture_kind);
 			return 0;
@@ -988,7 +1304,8 @@ static void texture_release(int slot_index)
 	 * si le meme modele ou un modele voisin est recharge peu apres. */
 }
 
-static int load_named_texture(const char *tex_name, int *out_slot)
+static int load_named_texture(uint32_t mission_index,
+	const char *tex_name, int *out_slot)
 {
 	char asset_name[128];
 	char full_path[256];
@@ -1002,12 +1319,13 @@ static int load_named_texture(const char *tex_name, int *out_slot)
 		&& s_texture_cache[*out_slot].state == 1)
 		return *out_slot;
 
-	if (!find_texture_asset_by_name(tex_name, asset_name, sizeof(asset_name)))
+	if (!find_texture_asset_by_name(
+		mission_index, tex_name, asset_name, sizeof(asset_name)))
 	{
 		if (strcmp(tex_name, "Hitman_Head_01") == 0)
-			snprintf(asset_name, sizeof(asset_name), "b00dd940d882471bc2cdd6dd.t3x");
+			snprintf(asset_name, sizeof(asset_name), "ac4c9a27c774abaf2fca4169.t3x");
 		else if (strcmp(tex_name, "Hitman_Openjacket") == 0)
-			snprintf(asset_name, sizeof(asset_name), "618a32f1881f5bf7c69ebc3a.t3x");
+			snprintf(asset_name, sizeof(asset_name), "d22eafd7574ab636fe95da46.t3x");
 		else
 			return -1;
 	}
@@ -1050,6 +1368,7 @@ static int load_hitman_model(void)
 	uint8_t *data = NULL;
 	size_t size = 0;
 	uint32_t vertex_count, index_count, batch_count, index;
+	uint32_t hitman_mission_index;
 	size_t batch_offset, vertex_offset, index_offset;
 	float pos_origin[3], pos_scale[3], uv_origin[2], uv_scale[2];
 
@@ -1064,6 +1383,11 @@ static int load_hitman_model(void)
 	vertex_count = read_u32(data + 8);
 	index_count = read_u32(data + 12);
 	batch_count = read_u32(data + 16);
+	if (!find_mission_index("C1_1", &hitman_mission_index))
+	{
+		free(data);
+		return 0;
+	}
 	if (vertex_count == 0 || index_count == 0 || batch_count == 0)
 	{
 		free(data);
@@ -1096,6 +1420,10 @@ static int load_hitman_model(void)
 	if (!s_hitman_model.vertices || !s_hitman_model.indices || !s_hitman_model.batches)
 	{
 		free(data);
+		model_release(&s_hitman_model);
+		memset(&s_hitman_model, 0, sizeof(s_hitman_model));
+		s_hitman_head_slot = -1;
+		s_hitman_suit_slot = -1;
 		return 0;
 	}
 
@@ -1121,14 +1449,34 @@ static int load_hitman_model(void)
 	}
 
 	for (index = 0; index < index_count; ++index)
-		((uint16_t *)s_hitman_model.indices)[index] = read_u16(data + index_offset + index * 2);
+	{
+		uint16_t vertex_index = read_u16(data + index_offset + index * 2);
+		if (vertex_index >= vertex_count)
+		{
+			free(data);
+			model_release(&s_hitman_model);
+			memset(&s_hitman_model, 0, sizeof(s_hitman_model));
+			s_hitman_head_slot = -1;
+			s_hitman_suit_slot = -1;
+			return 0;
+		}
+		((uint16_t *)s_hitman_model.indices)[index] = vertex_index;
+	}
 
 	s_hitman_model.vertex_count = vertex_count;
 	s_hitman_model.index_count = index_count;
 	s_hitman_model.batch_count = batch_count;
 
-	load_named_texture("Hitman_Head_01", &s_hitman_head_slot);
-	load_named_texture("Hitman_Openjacket", &s_hitman_suit_slot);
+	for (index = 0; index < batch_count; ++index)
+	{
+		s_hitman_model.batches[index].texture_slot = -1;
+		s_hitman_model.batches[index].light_texture_slot = -1;
+	}
+
+	load_named_texture(hitman_mission_index,
+		"Hitman_Head_01", &s_hitman_head_slot);
+	load_named_texture(hitman_mission_index,
+		"Hitman_Openjacket", &s_hitman_suit_slot);
 
 	for (index = 0; index < batch_count; ++index)
 	{
@@ -1143,6 +1491,18 @@ static int load_hitman_model(void)
 		b->face_flags = read_u32(record + 20);
 		b->light_texture_slot = -1;
 
+		if (b->first_index > index_count
+			|| b->index_count > index_count - b->first_index
+			|| b->index_count == 0 || b->index_count % 3 != 0)
+		{
+			free(data);
+			model_release(&s_hitman_model);
+			memset(&s_hitman_model, 0, sizeof(s_hitman_model));
+			s_hitman_head_slot = -1;
+			s_hitman_suit_slot = -1;
+			return 0;
+		}
+
 		if (index == 0)
 			b->texture_slot = s_hitman_head_slot;
 		else if (index == 2)
@@ -1150,6 +1510,11 @@ static int load_hitman_model(void)
 		else
 			b->texture_slot = -1;
 	}
+
+	GSPGPU_FlushDataCache(s_hitman_model.vertices,
+		(size_t)vertex_count * sizeof(Vertex));
+	GSPGPU_FlushDataCache(s_hitman_model.indices,
+		(size_t)index_count * sizeof(uint16_t));
 
 	free(data);
 	s_hitman_model_loaded = 1;
@@ -1331,8 +1696,11 @@ static int model_load(uint32_t mission_index, uint32_t model_id, Model *out_mode
 				slot = get_texture_slot(
 					mission_index, batch->texture_id, 1, &transient);
 				if (slot < 0 && !transient)
+				{
 					slot = get_texture_slot(
 						mission_index, batch->texture_id, 2, &transient);
+					use_light_uv_as_base = slot >= 0;
+				}
 				if (slot < 0 && !transient
 					&& batch->light_texture_id != NO_TEXTURE)
 				{
@@ -1579,14 +1947,66 @@ static void player_update_matrix(SceneObject *obj, float x, float y, float z, fl
 	obj->radius = 120.0f;
 }
 
+static void player_apply_procedural_motion(SceneObject *obj)
+{
+	float bob = 0.0f;
+	float sway = 0.0f;
+	float tilt = 0.0f;
+
+	if (s_player.animation_state == ANIMATION_WALK)
+	{
+		bob = sinf(s_player.animation_time * 9.0f) * 5.0f;
+		sway = sinf(s_player.animation_time * 9.0f + 1.5707963f) * 0.025f;
+	}
+	else if (s_player.animation_state == ANIMATION_RUN)
+	{
+		bob = sinf(s_player.animation_time * 13.0f) * 9.0f;
+		sway = sinf(s_player.animation_time * 13.0f + 1.5707963f) * 0.045f;
+	}
+	else if (s_player.animation_state == ANIMATION_JUMP)
+	{
+		tilt = -0.12f;
+	}
+	else if (s_player.animation_state == ANIMATION_ATTACK)
+	{
+		float attack_phase = s_player.attack_timer;
+		tilt = sinf(fminf(1.0f, attack_phase) * 3.14159265f) * 0.18f;
+		sway = -tilt;
+	}
+
+	obj->position[1] += bob;
+	obj->center[1] += bob;
+	{
+		C3D_Mtx *wm = &obj->world_matrix;
+		float cy = cosf(s_player.yaw);
+		float sy = sinf(s_player.yaw);
+		float ct = cosf(tilt);
+		float st = sinf(tilt);
+		float cs = cosf(sway);
+		float ss = sinf(sway);
+		wm->m[0 * 4 + 3] = cy * ct;
+		wm->m[0 * 4 + 2] = -sy * ss;
+		wm->m[0 * 4 + 1] = sy * ct;
+		wm->m[0 * 4 + 0] = s_player.position[0];
+		wm->m[1 * 4 + 3] = st * ss;
+		wm->m[1 * 4 + 2] = cs;
+		wm->m[1 * 4 + 1] = -st * cy;
+		wm->m[1 * 4 + 0] = s_player.position[1] + bob;
+		wm->m[2 * 4 + 3] = -sy * ct;
+		wm->m[2 * 4 + 2] = cy * ss;
+		wm->m[2 * 4 + 1] = cy * ct;
+		wm->m[2 * 4 + 0] = s_player.position[2];
+	}
+}
+
 #define MAX_CLIMB_SLOPE_NY 0.65f /* Pente max franchissable (~49 deg) */
 
 static inline void transform_point(const SceneObject *obj, const float local[3], float world[3])
 {
 	const C3D_Mtx *wm = &obj->world_matrix;
-	world[0] = local[0] * wm->m[0 * 4 + 3] + local[1] * wm->m[1 * 4 + 3] + local[2] * wm->m[2 * 4 + 3] + wm->m[3 * 4 + 3];
-	world[1] = local[0] * wm->m[0 * 4 + 2] + local[1] * wm->m[1 * 4 + 2] + local[2] * wm->m[2 * 4 + 2] + wm->m[3 * 4 + 2];
-	world[2] = local[0] * wm->m[0 * 4 + 1] + local[1] * wm->m[1 * 4 + 1] + local[2] * wm->m[2 * 4 + 1] + wm->m[3 * 4 + 1];
+	world[0] = local[0] * wm->m[0 * 4 + 3] + local[1] * wm->m[0 * 4 + 2] + local[2] * wm->m[0 * 4 + 1] + wm->m[0 * 4 + 0];
+	world[1] = local[0] * wm->m[1 * 4 + 3] + local[1] * wm->m[1 * 4 + 2] + local[2] * wm->m[1 * 4 + 1] + wm->m[1 * 4 + 0];
+	world[2] = local[0] * wm->m[2 * 4 + 3] + local[1] * wm->m[2 * 4 + 2] + local[2] * wm->m[2 * 4 + 1] + wm->m[2 * 4 + 0];
 }
 
 static inline int point_in_triangle_2d(float px, float pz,
@@ -1809,6 +2229,9 @@ static int can_move_to(float cur_x, float cur_y, float cur_z,
 	if (check_player_collision(target_x, cur_y, target_z, 30.0f))
 		return 0;
 
+	if (out_new_y)
+		*out_new_y = cur_y;
+
 	if (ground_height_ex(target_x, cur_y, target_z, &ground, &nx, &ny, &nz, &near_ladder, NULL))
 	{
 		float dy = ground - cur_y;
@@ -1831,6 +2254,45 @@ static int can_move_to(float cur_x, float cur_y, float cur_z,
 	}
 
 	return 1;
+}
+
+static void player_move_horizontal(float dx, float dz)
+{
+	float distance = fmaxf(fabsf(dx), fabsf(dz));
+	int steps = (int)ceilf(distance / PLAYER_MOVE_SUBSTEP);
+	int step;
+
+	if (steps < 1)
+		return;
+
+	dx /= (float)steps;
+	dz /= (float)steps;
+
+	for (step = 0; step < steps; ++step)
+	{
+		float new_y;
+		float target_x = s_player.position[0] + dx;
+		float target_z = s_player.position[2] + dz;
+
+		if (can_move_to(s_player.position[0], s_player.position[1],
+			s_player.position[2], target_x, s_player.position[2], &new_y))
+		{
+			s_player.position[0] = target_x;
+			if (new_y > s_player.position[1]
+				&& new_y <= s_player.position[1] + STEP_UP)
+				s_player.position[1] = new_y + PLAYER_GROUND_CLEARANCE;
+		}
+
+		target_z = s_player.position[2] + dz;
+		if (can_move_to(s_player.position[0], s_player.position[1],
+			s_player.position[2], s_player.position[0], target_z, &new_y))
+		{
+			s_player.position[2] = target_z;
+			if (new_y > s_player.position[1]
+				&& new_y <= s_player.position[1] + STEP_UP)
+				s_player.position[1] = new_y + PLAYER_GROUND_CLEARANCE;
+		}
+	}
 }
 
 static void player_update_vertical(float dt)
@@ -2029,6 +2491,29 @@ static void frame_cutscene_preview(void)
 	s_camera.position[2] = center[2] + distance;
 	s_camera.yaw = 3.14159265f;
 	s_camera.pitch = 0.0f;
+	s_cutscene_center[0] = center[0];
+	s_cutscene_center[1] = center[1];
+	s_cutscene_center[2] = center[2];
+	s_cutscene_distance = distance;
+	s_cutscene_time = 0.0f;
+}
+
+static void update_cutscene(float delta_seconds)
+{
+	float angle;
+
+	s_cutscene_time += delta_seconds;
+	if (s_cutscene_distance <= 0.0f)
+		return;
+	angle = 3.14159265f + sinf(s_cutscene_time * 0.12f) * 0.35f;
+	s_camera.position[0] = s_cutscene_center[0]
+		+ sinf(angle) * s_cutscene_distance;
+	s_camera.position[1] = s_cutscene_center[1]
+		+ 100.0f + sinf(s_cutscene_time * 0.25f) * 80.0f;
+	s_camera.position[2] = s_cutscene_center[2]
+		+ cosf(angle) * s_cutscene_distance;
+	s_camera.yaw = angle;
+	s_camera.pitch = -0.08f;
 }
 
 static int scene_load(void)
@@ -2043,7 +2528,21 @@ static int scene_load(void)
 	uint32_t index;
 	int has_interface_camera = 0;
 
-	if (!find_mission_index(&s_mission_index))
+	s_target_scene_object = -1;
+	s_exit_trigger_valid = 0;
+	s_mission_target_alive = 1;
+	s_mission_complete = 0;
+	s_mission_failed = 0;
+	s_player_health = 100.0f;
+	s_mission_message[0] = '\0';
+	s_inventory_keys = 0;
+	s_inventory_medkits = 0;
+	s_weapon_equipped = 0;
+	s_weapon_ammo = 0;
+	interpret_mission_scripts(s_mission_name);
+	load_mission_audio(s_mission_name);
+
+	if (!find_mission_index(s_mission_name, &s_mission_index))
 	{
 		snprintf(s_error, sizeof(s_error), "Mission %s introuvable dans index.bin", s_mission_name);
 		log_message(s_error);
@@ -2090,6 +2589,11 @@ static int scene_load(void)
 		SceneObject *obj;
 		uint32_t k;
 		int is_hero_candidate = 0;
+		int is_character = 0;
+		int is_guard = 0;
+		int is_target = 0;
+		int interaction_type = INTERACTION_NONE;
+		int interaction_variant = 0;
 
 		obj_name[0] = '\0';
 		if (read_string(data + string_offset, string_size,
@@ -2131,6 +2635,34 @@ static int scene_load(void)
 				&& (strstr(lower_hero, "hero/ground")
 					|| strstr(lower_hero, "characters/hero")))
 				is_hero_candidate = 1;
+
+			is_character = strstr(lower_hero, "characters/") != NULL
+				&& strstr(lower_hero, "/ground") != NULL;
+			is_target = strstr(lower_hero, "reddragon_chiefnegotiator") != NULL;
+			is_guard = is_character && !is_hero_candidate && !is_target;
+			if (strstr(lower_hero, "lift") || strstr(lower_hero, "elevator"))
+				interaction_type = INTERACTION_ELEVATOR;
+			else if (strstr(lower_hero, "door") || strstr(lower_hero, "gate"))
+				interaction_type = INTERACTION_DOOR;
+			else if (strstr(lower_hero, "pistol") || strstr(lower_hero, "weapon")
+				|| strstr(lower_hero, "gun") || strstr(lower_hero, "beretta"))
+				interaction_type = INTERACTION_WEAPON;
+			else if (strstr(lower_hero, "key") || strstr(lower_hero, "ammo")
+				|| strstr(lower_hero, "medikit") || strstr(lower_hero, "briefcase"))
+				interaction_type = INTERACTION_PICKUP;
+			if (strstr(lower_hero, "key"))
+				interaction_variant = 1;
+			else if (strstr(lower_hero, "medikit"))
+				interaction_variant = 2;
+
+			if (!s_frontend_scene && strstr(lower_hero, "exitbox"))
+			{
+				uint32_t exit_index;
+				for (exit_index = 0; exit_index < 6; ++exit_index)
+					s_exit_trigger_bounds[exit_index] =
+						read_f32(record + 96 + exit_index * 4);
+				s_exit_trigger_valid = 1;
+			}
 		}
 		else
 		{
@@ -2161,9 +2693,30 @@ static int scene_load(void)
 		obj->collision_disabled = is_non_solid_background(obj_name);
 		obj->is_ladder = (obj_name[0] != '\0' && (strstr(obj_name, "adder") || strstr(obj_name, "ADDER"))) ? 1 : 0;
 		obj->is_hidden = 0;
+		obj->is_character = (uint8_t)is_character;
+		obj->is_guard = (uint8_t)is_guard;
+		obj->is_target = (uint8_t)is_target;
+		obj->is_alive = 1;
+		obj->is_alerted = 0;
+		obj->interaction_type = (uint8_t)interaction_type;
+		obj->interaction_open = 0;
+		if (interaction_type == INTERACTION_DOOR)
+		{
+			obj->interaction_open = s_door_states[index];
+			obj->is_hidden = obj->interaction_open;
+			obj->collision_disabled = obj->interaction_open;
+		}
+		obj->interaction_variant = (uint8_t)interaction_variant;
+		obj->interaction_target_y = 0.0f;
 		obj->position[0] = matrix[12];
 		obj->position[1] = matrix[13];
 		obj->position[2] = matrix[14];
+		obj->patrol_origin[0] = obj->position[0];
+		obj->patrol_origin[1] = obj->position[1];
+		obj->patrol_origin[2] = obj->position[2];
+		obj->patrol_phase = (float)(obj->id % 628) * 0.01f;
+		obj->alert_timer = 0.0f;
+		obj->search_angle = obj->patrol_phase;
 
 		/*
 		 * Matrice Hitman : row-major, convention point x matrice.
@@ -2199,6 +2752,9 @@ static int scene_load(void)
 			obj->radius = sqrtf(hx * hx + hy * hy + hz * hz);
 			if (obj->radius < 100.0f)
 				obj->radius = 100.0f;
+
+			if (is_target)
+				s_target_scene_object = (int)(s_scene_object_count - 1);
 		}
 	}
 
@@ -2214,6 +2770,9 @@ static int scene_load(void)
 	s_player.position[0] = 0.0f;
 	s_player.position[1] = 0.0f;
 	s_player.position[2] = 0.0f;
+	s_player.animation_state = ANIMATION_IDLE;
+	s_player.animation_time = 0.0f;
+	s_player.attack_timer = 0.0f;
 	if (strcmp(s_mission_name, DEFAULT_MISSION) == 0)
 	{
 		s_player.position[0] = 1217.88f;
@@ -2258,6 +2817,9 @@ static int scene_load(void)
 		s_player.model_id = s_scene_objects[s_player.scene_obj_index].model_id;
 	else
 		s_player.model_id = 1514;
+	s_player.animation_state = ANIMATION_IDLE;
+	s_player.animation_time = 0.0f;
+	s_player.attack_timer = 0.0f;
 
 	if (s_frontend_scene)
 	{
@@ -2333,6 +2895,19 @@ static int scene_load(void)
 static void scene_unload(void)
 {
 	uint32_t i;
+
+	stop_mission_audio();
+
+	/* Liberation du modele permanent Agent 47 avant de vider le cache textures */
+	if (s_hitman_model_loaded)
+	{
+		model_release(&s_hitman_model);
+		memset(&s_hitman_model, 0, sizeof(s_hitman_model));
+		s_hitman_model_loaded = 0;
+		s_hitman_head_slot = -1;
+		s_hitman_suit_slot = -1;
+	}
+
 	for (i = 0; i < MAX_MODELS; ++i)
 	{
 		if (s_models[i].loaded)
@@ -2351,6 +2926,12 @@ static void scene_unload(void)
 		s_tex_index_data = NULL;
 		s_tex_index_size = 0;
 	}
+	if (s_script_data)
+	{
+		free(s_script_data);
+		s_script_data = NULL;
+		s_script_size = 0;
+	}
 	/* Remet a zero les drapeaux (echecs, reessais) pour la prochaine mission */
 	memset(s_models, 0, sizeof(s_models));
 	s_tex_loaded = 0;
@@ -2359,6 +2940,13 @@ static void scene_unload(void)
 	s_models_failed = 0;
 	s_scene_object_count = 0;
 	s_player.scene_obj_index = -1;
+	s_target_scene_object = -1;
+	s_exit_trigger_valid = 0;
+	s_mission_target_alive = 1;
+	s_mission_complete = 0;
+	s_mission_failed = 0;
+	s_player_health = 100.0f;
+	s_mission_message[0] = '\0';
 }
 
 static void scene_free_all(void)
@@ -2482,6 +3070,8 @@ static int scene_init(void)
 		GPU_TEXTURE1, GPU_PREVIOUS, 0);
 	C3D_TexEnvFunc(environment, C3D_Both, GPU_MODULATE);
 
+	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+		GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
 	C3D_CullFace(GPU_CULL_NONE);
 	C3D_AlphaTest(false, GPU_GEQUAL, 26);
@@ -2544,6 +3134,11 @@ static void scene_draw(void)
 		const SceneObject *obj = &s_scene_objects[index];
 		float dx, dy, dz, dist_sq, xc, yc, zc, r, max_dist;
 		Model *model;
+
+		if (s_hitman_model_loaded && index == (uint32_t)s_player.scene_obj_index)
+			continue;
+		if (!obj->is_alive || obj->is_hidden)
+			continue;
 
 		if (obj->model_id >= MAX_MODELS)
 			continue;
@@ -2663,6 +3258,19 @@ static void scene_draw(void)
 			C3D_AlphaTest(
 				(batch->face_flags & FTX_FLAG_OPACITY_TEST) != 0,
 				GPU_GEQUAL, 26);
+			if (batch->face_flags & FTX_FLAG_OPACITY_TEST)
+			{
+				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+					GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+					GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+				C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+			}
+			else
+			{
+				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+					GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+				C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+			}
 			C3D_DrawElements(GPU_TRIANGLES, batch->index_count,
 				C3D_UNSIGNED_SHORT,
 				(uint16_t *)model->indices + batch->first_index);
@@ -2675,8 +3283,8 @@ static void scene_draw(void)
 			break;
 	}
 
-	/* === Dessin du modele permanent Agent 47 en mode 3eme personne === */
-	if (s_camera_mode == CAMERA_MODE_THIRD_PERSON
+	/* === Dessin du modele permanent Agent 47 (3eme personne ou camera libre) === */
+	if (!s_frontend_scene
 		&& s_hitman_model_loaded && s_hitman_model.vertices
 		&& s_player.scene_obj_index >= 0
 		&& (uint32_t)s_player.scene_obj_index < s_scene_object_count)
@@ -2701,6 +3309,19 @@ static void scene_draw(void)
 			if (s_modulation_white_texture_initialized)
 				C3D_TexBind(1, &s_modulation_white_texture);
 			C3D_AlphaTest((batch->face_flags & FTX_FLAG_OPACITY_TEST) != 0, GPU_GEQUAL, 26);
+			if (batch->face_flags & FTX_FLAG_OPACITY_TEST)
+			{
+				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+					GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+					GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+				C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+			}
+			else
+			{
+				C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+					GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+				C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+			}
 			C3D_DrawElements(GPU_TRIANGLES, batch->index_count,
 				C3D_UNSIGNED_SHORT,
 				(uint16_t *)s_hitman_model.indices + batch->first_index);
@@ -2872,19 +3493,388 @@ static int switch_named_scene(const char *scene_name, uint32_t frontend_state)
 	return start_named_scene(scene_name, frontend_state);
 }
 
+static void update_guards(float delta_seconds, u32 keys)
+{
+	uint32_t i;
+
+	if (s_script_event_alarm && !s_script_alarm_triggered)
+	{
+		for (i = 0; i < s_scene_object_count; ++i)
+		{
+			if (s_scene_objects[i].is_guard
+				&& s_scene_objects[i].is_alive)
+				s_scene_objects[i].is_alerted = 1;
+		}
+		s_script_alarm_triggered = 1;
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Alarme declenchee par le script.");
+	}
+
+	for (i = 0; i < s_scene_object_count; ++i)
+	{
+		SceneObject *guard = &s_scene_objects[i];
+		float dx = s_player.position[0] - guard->position[0];
+		float dz = s_player.position[2] - guard->position[2];
+		float distance = sqrtf(dx * dx + dz * dz);
+		float new_y;
+
+		if (!guard->is_guard || !guard->is_alive)
+			continue;
+
+		if (distance < 900.0f
+			|| (keys & KEY_B && distance < 600.0f))
+		{
+			guard->is_alerted = 1;
+			guard->alert_timer = 8.0f;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				distance < 900.0f ? "Un garde a vous en vue."
+					: "Un garde a entendu votre course.");
+		}
+
+		if (!guard->is_alerted)
+		{
+			float patrol_x = guard->patrol_origin[0]
+				+ sinf(s_player.animation_time * 0.35f + guard->patrol_phase) * 180.0f;
+			float patrol_z = guard->patrol_origin[2]
+				+ cosf(s_player.animation_time * 0.35f + guard->patrol_phase) * 180.0f;
+			float patrol_dx = patrol_x - guard->position[0];
+			float patrol_dz = patrol_z - guard->position[2];
+			float patrol_len = sqrtf(patrol_dx * patrol_dx + patrol_dz * patrol_dz);
+
+			if (patrol_len > 1.0f)
+			{
+				float speed = 55.0f * delta_seconds;
+				float target_x = guard->position[0] + patrol_dx / patrol_len * speed;
+				float target_z = guard->position[2] + patrol_dz / patrol_len * speed;
+				if (can_move_to(guard->position[0], guard->position[1],
+					guard->position[2], target_x, target_z, &new_y))
+				{
+					guard->position[0] = target_x;
+					guard->position[2] = target_z;
+					player_update_matrix(guard, guard->position[0],
+						guard->position[1], guard->position[2],
+						atan2f(patrol_dx, patrol_dz));
+				}
+			}
+			continue;
+		}
+
+		if (guard->alert_timer > 0.0f)
+			guard->alert_timer -= delta_seconds;
+
+		if (distance > 170.0f && distance > 0.01f)
+		{
+			float speed = 90.0f * delta_seconds;
+			float target_x = guard->position[0] + dx / distance * speed;
+			float target_z = guard->position[2] + dz / distance * speed;
+			if (can_move_to(guard->position[0], guard->position[1],
+				guard->position[2], target_x, target_z, &new_y))
+			{
+				guard->position[0] = target_x;
+				guard->position[2] = target_z;
+				if (new_y >= guard->position[1] - STEP_UP
+					&& new_y <= guard->position[1] + STEP_UP)
+					guard->position[1] = new_y + PLAYER_GROUND_CLEARANCE;
+				player_update_matrix(guard, guard->position[0],
+					guard->position[1], guard->position[2],
+					atan2f(dx, dz));
+			}
+		}
+		else if (distance <= 170.0f)
+		{
+			s_player_health -= 12.0f * delta_seconds;
+			if (s_player_health < 0.0f)
+				s_player_health = 0.0f;
+			if (s_player_health == 0.0f)
+			{
+				s_mission_failed = 1;
+				snprintf(s_mission_message, sizeof(s_mission_message),
+					"Mission echouee : 47 est neutralise.");
+			}
+		}
+
+		if (guard->alert_timer <= 0.0f)
+		{
+			guard->is_alerted = 0;
+			guard->search_angle += delta_seconds * 0.7f;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Le garde reprend sa patrouille.");
+		}
+	}
+}
+
+static int player_attack(void)
+{
+	uint32_t i;
+	int nearest = -1;
+	float nearest_distance_sq = 420.0f * 420.0f;
+
+	s_player.animation_state = ANIMATION_ATTACK;
+	s_player.attack_timer = 0.45f;
+
+	for (i = 0; i < s_scene_object_count; ++i)
+	{
+		const SceneObject *npc = &s_scene_objects[i];
+		float dx, dz, distance_sq;
+
+		if ((!npc->is_target && !npc->is_guard) || !npc->is_alive)
+			continue;
+
+		dx = npc->position[0] - s_player.position[0];
+		dz = npc->position[2] - s_player.position[2];
+		distance_sq = dx * dx + dz * dz;
+		if (distance_sq < nearest_distance_sq)
+		{
+			nearest_distance_sq = distance_sq;
+			nearest = (int)i;
+		}
+	}
+
+	if (nearest < 0)
+	{
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Aucune cible a portee.");
+		return 0;
+	}
+
+	{
+		SceneObject *npc = &s_scene_objects[nearest];
+		npc->is_alive = 0;
+		npc->is_hidden = 1;
+		if (npc->is_target)
+		{
+			s_mission_target_alive = 0;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Objectif termine : cible eliminee.");
+		}
+		else
+		{
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Garde neutralise.");
+		}
+	}
+	return 1;
+}
+
+static int player_interact(void)
+{
+	uint32_t i;
+	int nearest = -1;
+	float nearest_distance_sq = 420.0f * 420.0f;
+
+	for (i = 0; i < s_scene_object_count; ++i)
+	{
+		SceneObject *obj = &s_scene_objects[i];
+		float dx, dz, distance_sq;
+
+		if (!obj->interaction_type)
+			continue;
+
+		dx = obj->position[0] - s_player.position[0];
+		dz = obj->position[2] - s_player.position[2];
+		distance_sq = dx * dx + dz * dz;
+		if (distance_sq < nearest_distance_sq)
+		{
+			nearest_distance_sq = distance_sq;
+			nearest = (int)i;
+		}
+	}
+
+	if (nearest < 0)
+		return 0;
+
+	{
+		SceneObject *obj = &s_scene_objects[nearest];
+		if (obj->interaction_type == INTERACTION_DOOR)
+		{
+			obj->interaction_open = (uint8_t)!obj->interaction_open;
+			obj->is_hidden = obj->interaction_open;
+			obj->collision_disabled = obj->interaction_open;
+			s_door_states[nearest] = obj->interaction_open;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				obj->interaction_open ? "Porte ouverte." : "Porte fermee.");
+		}
+		else if (obj->interaction_type == INTERACTION_ELEVATOR)
+		{
+			float direction = s_player.position[1] < obj->position[1] + 700.0f
+				? 1400.0f : -1400.0f;
+			obj->interaction_open = 1;
+			obj->interaction_target_y = s_player.position[1] + direction;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Ascenseur appele.");
+		}
+		else if (obj->interaction_type == INTERACTION_WEAPON)
+		{
+			obj->is_hidden = 1;
+			obj->collision_disabled = 1;
+			s_weapon_equipped = 1;
+			s_weapon_ammo += 12;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Arme ramassee : 12 munitions.");
+		}
+		else
+		{
+			obj->is_hidden = 1;
+			obj->collision_disabled = 1;
+			if (obj->interaction_variant == 1)
+				s_inventory_keys++;
+			else if (obj->interaction_variant == 2)
+				s_inventory_medkits++;
+			else
+				s_weapon_ammo += 6;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Objet ramasse.");
+		}
+	}
+	return 1;
+}
+
+static void player_fire(void)
+{
+	uint32_t i;
+	int nearest = -1;
+	float nearest_distance_sq = 1400.0f * 1400.0f;
+
+	if (!s_weapon_equipped || s_weapon_ammo <= 0)
+	{
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			s_weapon_equipped ? "Plus de munitions." : "Aucune arme equipee.");
+		return;
+	}
+
+	for (i = 0; i < s_scene_object_count; ++i)
+	{
+		SceneObject *npc = &s_scene_objects[i];
+		float dx, dz, distance_sq;
+
+		if (!npc->is_guard || !npc->is_alive)
+			continue;
+		dx = npc->position[0] - s_player.position[0];
+		dz = npc->position[2] - s_player.position[2];
+		distance_sq = dx * dx + dz * dz;
+		if (distance_sq < nearest_distance_sq)
+		{
+			nearest_distance_sq = distance_sq;
+			nearest = (int)i;
+		}
+	}
+
+	s_weapon_ammo--;
+	s_player.attack_timer = 0.25f;
+	if (nearest >= 0)
+	{
+		s_scene_objects[nearest].is_alive = 0;
+		s_scene_objects[nearest].is_hidden = 1;
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Garde neutralise a distance.");
+	}
+	else
+	{
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Munition depensee.");
+	}
+}
+
 static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
-	circlePosition cstick, float delta_seconds)
+	circlePosition cstick, touchPosition touch, float delta_seconds)
 {
 	float rot_speed = 2.0f;
 	float speed = (keys & KEY_B) ? 3000.0f : 1200.0f;
 	float prev_dist = s_view_dist;
+	uint32_t interaction_index;
 
-	/* A : brouillard on/off */
+	if (keys_down & KEY_TOUCH)
+	{
+		if (touch.px < 160)
+		{
+			s_inventory_open = !s_inventory_open;
+			s_map_open = 0;
+		}
+		else
+		{
+			s_map_open = !s_map_open;
+			s_inventory_open = 0;
+		}
+	}
+
+	s_player.animation_time += delta_seconds;
+	if (s_player.attack_timer > 0.0f)
+		s_player.attack_timer = fmaxf(0.0f,
+			s_player.attack_timer - delta_seconds);
+
+	if (s_script_event_dialogue && s_mission_message[0] == '\0')
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Dialogue en cours.");
+	if (s_script_event_objective && s_mission_target_alive)
+		snprintf(s_mission_message, sizeof(s_mission_message),
+			"Objectif script : eliminer la cible.");
+
+	for (interaction_index = 0; interaction_index < s_scene_object_count;
+		++interaction_index)
+	{
+		SceneObject *obj = &s_scene_objects[interaction_index];
+		float difference;
+
+		if (obj->interaction_type != INTERACTION_ELEVATOR
+			|| !obj->interaction_open)
+			continue;
+
+		difference = obj->interaction_target_y - s_player.position[1];
+		if (fabsf(difference) < 10.0f)
+		{
+			s_player.position[1] = obj->interaction_target_y;
+			obj->interaction_open = 0;
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Ascenseur arrive.");
+		}
+		else
+		{
+			s_player.position[1] += copysignf(
+				fminf(fabsf(difference), 500.0f * delta_seconds),
+				difference);
+		}
+	}
+
+	if (!s_mission_complete && !s_mission_failed)
+		update_guards(delta_seconds, keys);
+
+	if (!s_mission_complete && !s_mission_failed
+		&& s_mission_target_alive == 0 && s_exit_trigger_valid)
+	{
+		const float *b = s_exit_trigger_bounds;
+		if (s_player.position[0] >= b[0] && s_player.position[0] <= b[3]
+			&& s_player.position[1] >= b[1] && s_player.position[1] <= b[4]
+			&& s_player.position[2] >= b[2] && s_player.position[2] <= b[5])
+		{
+			s_mission_complete = 1;
+			if (s_mission_index < MAX_MISSIONS)
+			{
+				s_mission_success[s_mission_index] = 1;
+				save_game_state();
+			}
+			snprintf(s_mission_message, sizeof(s_mission_message),
+				"Mission reussie : sortie atteinte.");
+		}
+	}
+
+	/* A : interagir en vue 47, attaquer si rien n'est a portee */
 	if (keys_down & KEY_A)
 	{
-		s_fog_enabled = !s_fog_enabled;
-		fog_apply();
+		if (s_camera_mode == CAMERA_MODE_THIRD_PERSON)
+		{
+			if (!player_interact())
+				player_attack();
+		}
+		else
+		{
+			s_fog_enabled = !s_fog_enabled;
+			fog_apply();
+			save_game_state();
+		}
 	}
+
+	if (keys_down & KEY_Y && s_camera_mode == CAMERA_MODE_THIRD_PERSON)
+		player_fire();
 
 	/* L / R : distance d'affichage -/+ (le brouillard suit) */
 	if (keys & KEY_R)
@@ -2894,7 +3884,10 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 	if (s_view_dist > MAX_VIEW_LIMIT) s_view_dist = MAX_VIEW_LIMIT;
 	if (s_view_dist < MIN_VIEW_DIST) s_view_dist = MIN_VIEW_DIST;
 	if (s_view_dist != prev_dist)
+	{
 		fog_rebuild();
+		save_game_state();
+	}
 
 	/* SELECT : Agent 47 3eme personne <-> Camera Libre */
 	if (keys_down & KEY_SELECT)
@@ -2953,7 +3946,7 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 			float move_len = sqrtf(move_dir_x * move_dir_x + move_dir_z * move_dir_z);
 			if (move_len > 0.01f)
 			{
-				float player_speed, amount, move_x, move_z, tx, tz;
+				float player_speed, amount, move_x, move_z;
 
 				move_dir_x /= move_len;
 				move_dir_z /= move_len;
@@ -2971,27 +3964,7 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 				move_x = move_dir_x * player_speed * amount * delta_seconds;
 				move_z = move_dir_z * player_speed * amount * delta_seconds;
 
-				tx = s_player.position[0] + move_x;
-				tz = s_player.position[2] + move_z;
-				{
-					float new_y;
-					/* Deplacement X : verifie collision + franchissement de marche */
-					if (can_move_to(s_player.position[0], s_player.position[1], s_player.position[2],
-						tx, s_player.position[2], &new_y))
-					{
-						s_player.position[0] = tx;
-						if (new_y > s_player.position[1] && new_y <= s_player.position[1] + STEP_UP)
-							s_player.position[1] = new_y + PLAYER_GROUND_CLEARANCE;
-					}
-					/* Deplacement Z */
-					if (can_move_to(s_player.position[0], s_player.position[1], s_player.position[2],
-						s_player.position[0], tz, &new_y))
-					{
-						s_player.position[2] = tz;
-						if (new_y > s_player.position[1] && new_y <= s_player.position[1] + STEP_UP)
-							s_player.position[1] = new_y + PLAYER_GROUND_CLEARANCE;
-					}
-				}
+				player_move_horizontal(move_x, move_z);
 			}
 		}
 
@@ -3042,10 +4015,23 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 			s_player.vy = PLAYER_JUMP_SPEED;
 		player_update_vertical(delta_seconds);
 
+		if (s_player.attack_timer > 0.0f)
+			s_player.animation_state = ANIMATION_ATTACK;
+		else if (s_player.vy != 0.0f
+			|| (s_player.position[1] > 1.0f && !player_is_grounded()))
+			s_player.animation_state = ANIMATION_JUMP;
+		else if (abs(cpad.dy) > 15 || abs(cpad.dx) > 15)
+			s_player.animation_state = (keys & KEY_B)
+				? ANIMATION_RUN : ANIMATION_WALK;
+		else
+			s_player.animation_state = ANIMATION_IDLE;
+
 		if (s_player.scene_obj_index >= 0 && (uint32_t)s_player.scene_obj_index < s_scene_object_count)
 		{
 			player_update_matrix(&s_scene_objects[s_player.scene_obj_index],
 				s_player.position[0], s_player.position[1], s_player.position[2], s_player.yaw);
+			player_apply_procedural_motion(
+				&s_scene_objects[s_player.scene_obj_index]);
 		}
 
 		blend = fminf(1.0f, 8.0f * delta_seconds);
@@ -3117,7 +4103,7 @@ static void update_play(u32 keys, u32 keys_down, circlePosition cpad,
 static void print_menu(MenuPage page, int selected, const char *message)
 {
 	static const char *main_entries[] = {
-		"Jouer (indisponible)",
+		"Jouer - Mission 1",
 		"Nouveau jeu (aperçu)",
 		"Charger (aperçu)",
 		"Explorer les missions",
@@ -3150,7 +4136,9 @@ static void print_menu(MenuPage page, int selected, const char *message)
 		printf("Explorateur de missions (%d scenes)\x1b[K\n\n", s_mission_count);
 		item_count = s_mission_count;
 		for (row = 0; row < item_count; ++row)
-			printf("%c %-34s\x1b[K\n", row == selected ? '>' : ' ', s_mission_names[row]);
+			printf("%c %-34s %s\x1b[K\n", row == selected ? '>' : ' ',
+				s_mission_names[row],
+				s_mission_success[row] ? "[REUSSIE]" : "");
 		break;
 	case MENU_PAGE_CUTSCENES:
 		printf("Cinematiques converties (%d)\x1b[K\n\n", s_cutscene_count);
@@ -3209,6 +4197,48 @@ static void print_hud(unsigned int fps)
 	printf("Distance : %.0f m  (L- / R+)\x1b[K\n", s_view_dist / 100.0f);
 	printf("47 : %.0f %.0f %.0f\x1b[K\n",
 		s_player.position[0], s_player.position[1], s_player.position[2]);
+	printf("Sante : %.0f  Objectif : %s\x1b[K\n",
+		s_player_health,
+		s_mission_complete ? "MISSION REUSSIE"
+		: s_mission_failed ? "MISSION ECHOUEE"
+		: s_mission_target_alive ? "Eliminer la cible"
+		: "Atteindre la sortie");
+	printf("Inventaire : clefs:%d medikits:%d arme:%s/%d\x1b[K\n",
+		s_inventory_keys, s_inventory_medkits,
+		s_weapon_equipped ? "equipped" : "aucune", s_weapon_ammo);
+	if (s_inventory_open)
+		printf("Inventaire tactile : [clef:%d] [medikit:%d] [arme:%d]\x1b[K\n",
+			s_inventory_keys, s_inventory_medkits, s_weapon_ammo);
+	if (s_map_open)
+	{
+		int map_x, map_z;
+		printf("Carte tactile (P=47 T=cible E=sortie)\x1b[K\n");
+		for (map_z = -2; map_z <= 2; ++map_z)
+		{
+			char row_map[11];
+			for (map_x = -2; map_x <= 2; ++map_x)
+			{
+				float world_x = s_player.position[0] + map_x * 600.0f;
+				float world_z = s_player.position[2] + map_z * 600.0f;
+				char mark = '.';
+				if (map_x == 0 && map_z == 0)
+					mark = 'P';
+				else if (s_target_scene_object >= 0
+					&& fabsf(world_x - s_scene_objects[s_target_scene_object].position[0]) < 300.0f
+					&& fabsf(world_z - s_scene_objects[s_target_scene_object].position[2]) < 300.0f)
+					mark = 'T';
+				else if (s_exit_trigger_valid
+					&& world_x >= s_exit_trigger_bounds[0] && world_x <= s_exit_trigger_bounds[3]
+					&& world_z >= s_exit_trigger_bounds[2] && world_z <= s_exit_trigger_bounds[5])
+					mark = 'E';
+				row_map[map_x + 2] = mark;
+			}
+			row_map[5] = '\0';
+			printf("%s\x1b[K\n", row_map);
+		}
+	}
+	if (s_mission_message[0])
+		printf("%-.48s\x1b[K\n", s_mission_message);
 	printf("Objets: %lu/%lu  Tri:%lu  DC:%lu\x1b[K\n",
 		(unsigned long)s_drawn_objects, (unsigned long)s_scene_object_count,
 		(unsigned long)s_drawn_triangles, (unsigned long)s_draw_calls);
@@ -3231,6 +4261,7 @@ static void print_hud(unsigned int fps)
 		printf("Pad   : deplacer 47\x1b[K\n");
 		printf("B     : courir\x1b[K\n");
 		printf("X     : sauter\x1b[K\n");
+		printf("A     : attaque rapprochee\x1b[K\n");
 		printf("C/Croix: tourner la camera\x1b[K\n");
 	}
 	else
@@ -3268,6 +4299,12 @@ int main(void)
 		osSetSpeedupEnable(true);
 
 	irrstInit();
+	s_ndsp_initialized = ndspInit() == 0;
+	if (s_ndsp_initialized)
+	{
+		ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+		ndspChnReset(0);
+	}
 
 	if (!C3D_Init(GPU_CMDBUF_SIZE))
 	{
@@ -3306,6 +4343,7 @@ int main(void)
 		else
 		{
 			engine_ok = 1;
+			load_game_state();
 			for (i = 0; i < s_mission_count; ++i)
 			{
 				if (strcmp(s_mission_names[i], DEFAULT_MISSION) == 0)
@@ -3340,6 +4378,7 @@ int main(void)
 		u32 keys_down;
 		circlePosition cpad;
 		circlePosition cstick;
+		touchPosition touch;
 		u64 now = osGetTime();
 		float delta_seconds = (float)(now - previous_frame_time) / 1000.0f;
 
@@ -3354,6 +4393,11 @@ int main(void)
 		keys_down = hidKeysDown();
 		hidCircleRead(&cpad);
 		irrstCstickRead(&cstick);
+		hidTouchRead(&touch);
+
+		if (in_menu && menu_page == MENU_PAGE_CUTSCENE_VIEW
+			&& menu_scene_visible)
+			update_cutscene(delta_seconds);
 
 		if (in_menu)
 		{
@@ -3437,8 +4481,18 @@ int main(void)
 					switch (selected)
 					{
 					case 0:
-						snprintf(menu_msg, sizeof(menu_msg),
-							"Le lancement du jeu n'est pas encore implemente.");
+						render_blank_frame();
+						scene_unload();
+						if (start_named_scene(DEFAULT_MISSION, 0))
+						{
+							in_menu = 0;
+							menu_scene_visible = 0;
+							menu_msg[0] = '\0';
+						}
+						else
+						{
+							snprintf(menu_msg, sizeof(menu_msg), "%s", s_error);
+						}
 						break;
 					case 1:
 					case 2:
@@ -3612,7 +4666,7 @@ int main(void)
 			}
 			else
 			{
-				update_play(keys, keys_down, cpad, cstick, delta_seconds);
+				update_play(keys, keys_down, cpad, cstick, touch, delta_seconds);
 			}
 		}
 
@@ -3665,6 +4719,9 @@ int main(void)
 	if (!in_menu || menu_scene_visible)
 		render_blank_frame();
 	scene_exit();
+	stop_mission_audio();
+	if (s_ndsp_initialized)
+		ndspExit();
 	irrstExit();
 
 	if (s_package.file)

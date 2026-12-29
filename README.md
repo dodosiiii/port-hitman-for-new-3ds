@@ -24,7 +24,13 @@ Le projet est actuellement un **moteur d'exploration 3D de scènes** (visualiseu
 * ✅ Conversion des maillages de personnages en pose statique via leurs données de squelette.
 * ✅ Gestion intelligente du cache de textures LRU (élimination des clignotements).
 * ✅ Aperçu des scènes du menu d'origine, pages d'options et crédits ; exploration des missions et aperçus statiques des scènes de cinématiques.
-* ⏳ *En cours de développement* : lecture des animations (.ANM / .MOR), lecture des cinématiques, ragdoll physique, IA des PNJ, logique de jeu et lecture audio PCM. Le bouton de lancement du jeu est volontairement désactivé.
+* ✅ Boucle jouable initiale de la mission 1 : démarrage depuis « Jouer », attaque rapprochée, garde alerte basique, cible/objectif et sortie.
+* ✅ Mouvement procédural initial d'Agent 47 : bobine marche/course, inclinaison saut et posture d'attaque sur le modèle statique.
+* ✅ Lecture initiale des scripts `.SDL` convertis : dialogues, objectifs et alarmes influencent maintenant le runtime.
+* ✅ Lecture initiale des pistes PCM via `ndsp`.
+* ✅ Sauvegarde locale atomique des options, de la distance d'affichage, des missions réussies et des portes ouvertes.
+* ✅ IA gardes enrichie : patrouille, vision, ouïe, alerte, poursuite, combat et retour progressif à la patrouille.
+* ⏳ *En cours de développement* : lecture des animations squelette (.ANM / .MOR), cinématiques pleinement animées, ragdoll physique et scripts SDL complets.
 * ⚠️ Plusieurs textes et contrôles du menu sont des objets d'interface spéciaux, pas des maillages ; leur rendu fidèle n'est pas encore pris en charge.
 
 ---
@@ -141,9 +147,15 @@ Ce mode permet de visiter librement l'ensemble des décors et pièces de chaque 
 | **Circle Pad** | Déplacer l'Agent 47 (avec gestion de collision et hauteur du sol) |
 | **B (maintenu)** | Courir |
 | **X** | Sauter (depuis le sol) |
+| **A** | Attaque rapprochée sur la cible ou le garde le plus proche |
 | **C-Stick** ou **Croix directionnelle** | Faire pivoter la caméra en orbite autour de 47 |
+| **A** | Interagir avec une porte, un ascenseur ou un objet ramassable ; attaque rapprochée sinon |
+| **Y** | Tirer avec l'arme équipée |
 | **SELECT** | Revenir en Caméra Libre |
 | **START** | Quitter vers le menu |
+
+Sur l'écran tactile du bas : toucher la moitié gauche pour ouvrir l'inventaire,
+la moitié droite pour afficher la carte de mission.
 
 ---
 

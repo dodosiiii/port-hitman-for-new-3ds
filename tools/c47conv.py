@@ -175,8 +175,28 @@ def _texture_dimensions(width: int, height: int) -> tuple[int, int]:
     return nearest_power_of_two(width), nearest_power_of_two(height)
 
 
+
+
 def _texture_mipmap_levels(width: int, height: int) -> int:
     return max(0, min(width, height).bit_length() - 4)
+
+
+def _pad_texture_aspect(image: Image.Image, target_width: int, target_height: int) -> Image.Image:
+    scale = min(target_width / image.width, target_height / image.height)
+    fitted_width = max(1, round(image.width * scale))
+    fitted_height = max(1, round(image.height * scale))
+    fitted = image.resize((fitted_width, fitted_height), Image.Resampling.LANCZOS)
+    alpha_is_transparent = "A" in image.getbands() and any(
+        alpha != 255 for alpha in image.getchannel("A").get_flattened_data()
+    )
+    canvas_color = (0, 0, 0, 0) if alpha_is_transparent else (0, 0, 0, 255)
+    canvas = Image.new("RGBA", (target_width, target_height), canvas_color)
+    canvas.alpha_composite(
+        fitted,
+        ((target_width - fitted_width) // 2,
+         (target_height - fitted_height) // 2),
+    )
+    return canvas
 
 
 def _texture_vram_bytes(width: int, height: int) -> int:
@@ -224,7 +244,7 @@ def _convert_textures(
                 f"Texture {texture_kind}:{texture_id} has {len(rgba)} RGBA bytes, "
                 f"expected {width * height * 4}"
             )
-        if set(rgba[3::4]) == {0}:
+        if str(texture["format"]) == "PALN" and set(rgba[3::4]) == {0}:
             # Alpha a 0 partout : c'est l'octet de bourrage de la palette, pas de
             # la transparence. Sinon la texture serait invisible en jeu.
             opaque = bytearray(rgba)
@@ -233,10 +253,7 @@ def _convert_textures(
         target_width, target_height = _texture_dimensions(width, height)
         image = Image.frombytes("RGBA", (width, height), rgba)
         if image.size != (target_width, target_height):
-            image = image.resize(
-                (target_width, target_height),
-                Image.Resampling.LANCZOS,
-            )
+            image = _pad_texture_aspect(image, target_width, target_height)
         resized_rgba = image.tobytes()
         encoding, encoding_id = _texture_encoding(resized_rgba)
         digest = _texture_asset_digest(
